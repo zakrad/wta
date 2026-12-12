@@ -40,6 +40,10 @@ pub struct AgentState {
     pub sleeping: bool, // stopped on purpose (`s`) — dimmed `z` until resumed
     #[serde(default)]
     pub account: Option<String>, // Claude account (`wta account`) — its CLAUDE_CONFIG_DIR is set in the pane
+    #[serde(default)]
+    pub agent_cmd: Option<Vec<String>>, // tokenized agent command at spawn (role engine + --model/--effort) — reused on resume
+    #[serde(default)]
+    pub skip_permissions: Option<bool>, // permission bypass at spawn (false = `--safe`) — reused on resume; None = read env
 }
 
 pub fn wta_dir() -> Result<PathBuf> {

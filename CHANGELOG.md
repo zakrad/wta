@@ -13,6 +13,12 @@ All notable changes to **wta** are documented here. The format is based on
   `compare --keep` still removes a loser with commits, and keeps its branch.
 - **`wta review --replace`** — `wta review` no longer discards an existing
   `review-<builder>` that is running or has uncommitted work or commits unless you pass `--replace`.
+## [Unreleased]
+### Fixed
+- **Resume keeps the agent's command** — `wta resume`, `Enter`, account moves and
+  `supervise --failover` now relaunch the engine/role/model/effort and `--safe` the
+  agent was started with. Codex resumes with `resume --last`; engines with no known
+  resume flag start fresh with a note.
 
 ## [0.4.4] — 2026-11-16
 

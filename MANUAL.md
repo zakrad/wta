@@ -894,8 +894,15 @@ WTA_AGENT_CMD=aider wta new thing
 WTA_AGENT_CMD=bash  wta new scratch                    # kick the tyres, no tokens
 ```
 
-`--continue`-style resume is Claude's default; set `WTA_AGENT_RESUME_ARGS` for
-another CLI (or empty to just relaunch it).
+Resume relaunches the command the agent was started with (engine, `--role`,
+`--model`, `--effort`, `--safe`), then adds the engine's resume flag: claude
+`--continue`, codex `resume --last`. Other engines start a fresh conversation (wta
+says so). Set `WTA_AGENT_RESUME_ARGS` to give the flag yourself (or empty to just
+relaunch it). Agents from before this change have no saved command: they resume with
+the current `WTA_AGENT_CMD` and `--continue`, as before. Args after `--` in `wta new`
+apply to the first launch only; use `--role`, `--model` or `WTA_AGENT_CMD` for a flag
+that must stay on resume. `WTA_SKIP_PERMISSIONS=0` still turns the permission bypass
+off on every resume.
 
 ### Status detection for any agent (screen manifests)
 
@@ -975,8 +982,8 @@ all work with any CLI. A couple of conveniences lean **Claude Code**:
 - **Auto-trust-dismiss** (`WTA_AUTO_TRUST`) only matches Claude's folder-trust
   prompt; it's a harmless no-op for other agents.
 
-The defaults also lean Claude — `WTA_AGENT_CMD=claude`,
-`WTA_AGENT_RESUME_ARGS=--continue`, and `CLAUDE.local.md`/`.mcp.json` in
+The defaults also lean Claude — `WTA_AGENT_CMD=claude`, a per-engine resume
+flag (claude `--continue`, codex `resume --last`, others start fresh), and `CLAUDE.local.md`/`.mcp.json` in
 `WTA_CONTEXT_FILES`. Override them for your CLI and everything else works.
 
 ---
@@ -1042,7 +1049,7 @@ integrate:  api web ; wta wait api web --all --until idle && wta new $@ -- "wire
 | Var | Default | What |
 |---|---|---|
 | `WTA_AGENT_CMD` | `claude` | agent CLI started in each session (multi-word OK) |
-| `WTA_AGENT_RESUME_ARGS` | `--continue` | args appended when resuming (empty = none) |
+| `WTA_AGENT_RESUME_ARGS` | per engine (claude `--continue`, codex `resume --last`) | args appended when resuming (empty = none) |
 | `WTA_REVIEW_AGENT_CMD` | `$WTA_AGENT_CMD` | agent CLI for `wta review` |
 | `WTA_WORKTREE_DIR` | `.agents` | where worktrees live under the repo root |
 | `WTA_BRANCH_PREFIX` | `` (none) | prefix for a new agent's branch — empty = the bare task name; set `agent/` to restore the old naming |
