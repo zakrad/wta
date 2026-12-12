@@ -4,6 +4,15 @@ All notable changes to **wta** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- **Hooks survive upgrades.** Hooks, the guard hook, `cron` and the tmux keys now use
+  the `wta` on PATH (e.g. `/opt/homebrew/bin/wta`) when it is the same binary, not the
+  versioned Cellar or `target/` path. `wta install-hooks` rewrites stale wta entries
+  (and `--global` also fixes account settings).
+- **`wta doctor` flags broken hooks** — FAIL when a wta hook in `~/.claude`, the repo or
+  an account's settings.json names a missing or non-executable binary, with the fix command.
+
 ## [0.4.4] — 2026-11-16
 
 ### Added

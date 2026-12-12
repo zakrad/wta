@@ -687,7 +687,9 @@ an agent **finishes a turn** (Stop) or **asks a question** (Notification), `wta`
 
 It fires **once per turn** (not by polling), for wta-managed agents only (gated on
 `WTA_TASK`, so plain `claude` sessions that share the global hooks stay silent).
-Hooks are appended, never clobbered — your existing hooks are left intact.
+Hooks are appended, never clobbered — your existing hooks are left intact. The hook
+runs the `wta` on your PATH when that is the same binary (so a `brew upgrade` doesn't
+break it); re-running `install-hooks` rewrites a wta hook that names an old path.
 
 The toast is drawn *inside* the terminal via `tmux display-popup` — no macOS
 notification, no permissions — so it shows regardless of your OS notification
@@ -990,7 +992,9 @@ It prints, with ✓ / ✗ marks:
   you expect and not a stale default. A missing binary shows ✗ NOT FOUND on PATH.
 - **claude hooks** — whether `wta status` hooks are wired globally / in this repo
   (optional: they make Claude's `▲ needs-input` instant; other engines use screen
-  manifests regardless).
+  manifests regardless). A ✗ FAIL line means a wta hook (global, repo or account)
+  names a binary that is gone, e.g. after an upgrade; run the `wta install-hooks`
+  command it prints to rewrite it.
 - **claude history** (info) — `cleanupPeriodDays` from `~/.claude/settings.json`
   (unset = Claude Code's 30-day default). Agents idle longer than that can't
   `--continue`; resume them with `--fresh`.

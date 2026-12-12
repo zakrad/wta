@@ -13,6 +13,7 @@ mod guard;
 mod notify;
 mod org;
 mod roles;
+mod selfpath;
 mod status;
 mod supervise;
 mod tmux;

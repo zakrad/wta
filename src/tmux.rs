@@ -306,9 +306,7 @@ fn ensure_switch_keys() {
     if !dedicated() {
         return;
     }
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "wta".into());
+    let exe = crate::selfpath::stable_exe_str();
     let sh = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     for (key, dir) in [("M-]", "next"), ("M-[", "prev"), ("M-o", "last")] {
         let cmd = format!(
@@ -331,9 +329,7 @@ fn ensure_stop_key() {
     if !dedicated() {
         return;
     }
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "wta".into());
+    let exe = crate::selfpath::stable_exe_str();
     // single-quoted for tmux (no `$`/`~` expansion), double-quoted for the shell
     // 0.4.1–0.4.2 bound M-x; drop it so the old key does nothing on our server
     let _ = tmux().args(["unbind-key", "-n", "M-x"]).stderr(Stdio::null()).status();
@@ -364,9 +360,7 @@ fn ensure_copy_key() {
     if !dedicated() {
         return;
     }
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "wta".into());
+    let exe = crate::selfpath::stable_exe_str();
     let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let cmd = format!(
         "tmux -L {sock} display-popup -c '#{{client_name}}' -E -w 96% -h 96% -T ' copy mode · q closes ' \

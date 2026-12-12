@@ -2936,6 +2936,27 @@ pub fn doctor() -> Result<()> {
     if !global_hooks {
         println!("  \u{2192} run `wta install-hooks --global` to enable (other engines use screen manifests anyway)");
     }
+    // A hook that names a deleted binary (old Homebrew Cellar path, `cargo clean`ed
+    // target/) fails with exit 127 on every turn, silently. Check each path exists.
+    let mut hook_files: Vec<(PathBuf, &str)> = Vec::new();
+    if let Some(h) = dirs::home_dir() {
+        hook_files.push((h.join(".claude/settings.json"), "wta install-hooks --global"));
+    }
+    if let Some(r) = &root {
+        hook_files.push((r.join(".claude/settings.json"), "wta install-hooks"));
+    }
+    for (_, d) in crate::account::list() {
+        hook_files.push((d.join("settings.json"), "wta install-hooks --global"));
+    }
+    for (file, fix) in &hook_files {
+        for bin in crate::selfpath::broken_hook_bins(file) {
+            println!(
+                "  {} FAIL {}: hook runs {bin}, which is missing or not executable \u{2192} run `{fix}`",
+                ok(false),
+                file.display()
+            );
+        }
+    }
 
     // Claude Code deletes transcripts older than `cleanupPeriodDays` (default 30), and
     // then `wta resume` can no longer continue that agent's conversation.

@@ -185,7 +185,7 @@ pub fn seed_worktree(root: &Path, wt: &Path) -> Option<String> {
     if !is_enabled(root) {
         return None;
     }
-    let self_exe = std::env::current_exe().ok()?;
+    let self_exe = crate::selfpath::stable_exe()?;
     let cmd = format!("{} guard-check", self_exe.to_string_lossy());
     let path = wt.join(".claude/settings.local.json");
     if write_pretooluse(&path, &cmd).is_ok() {
@@ -233,21 +233,16 @@ fn write_pretooluse(path: &Path, command: &str) -> Result<()> {
         *arr = serde_json::json!([]);
     }
     let list = arr.as_array_mut().unwrap();
-    let already = list.iter().any(|g| {
-        g.get("hooks")
-            .and_then(|h| h.as_array())
-            .map(|hs| {
-                hs.iter()
-                    .any(|h| h.get("command").and_then(|c| c.as_str()) == Some(command))
-            })
-            .unwrap_or(false)
-    });
-    if !already {
-        list.push(serde_json::json!({
+    // rewrites a stale `<old path>/wta guard-check` instead of adding a second one
+    crate::selfpath::upsert_hook(
+        list,
+        command,
+        "guard-check",
+        serde_json::json!({
             "matcher": "Bash",
             "hooks": [{ "type": "command", "command": command }],
-        }));
-    }
+        }),
+    );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }

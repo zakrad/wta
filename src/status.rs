@@ -422,19 +422,40 @@ pub fn write_order(repo: &str, map: &HashMap<String, u32>) -> Result<()> {
     Ok(())
 }
 
+/// `wta install-hooks [--global]`. Writes the PATH `wta` when it is this binary (see
+/// `selfpath`), and rewrites wta hooks that name an old path. `--global` also refreshes
+/// `~/.wta/accounts/*/settings.json` (copies of your settings, made by `account add`).
 pub fn install_hooks(global: bool) -> Result<()> {
-    let self_path = std::env::current_exe().context("cannot resolve own path")?;
-    let self_str = self_path.to_string_lossy();
+    let exe = crate::selfpath::stable_exe().context("cannot resolve own path")?;
+    let exe = exe.to_string_lossy();
     let target = if global {
         dirs::home_dir().context("no home dir")?.join(".claude/settings.json")
     } else {
         crate::worktree::repo_root()?.join(".claude/settings.json")
     };
+    write_status_hooks(&target, &exe)?;
+    println!("wrote wta hooks into {}", target.display());
+    if global {
+        for (name, dir) in crate::account::list() {
+            let s = dir.join("settings.json");
+            if !s.exists() {
+                continue;
+            }
+            match write_status_hooks(&s, &exe) {
+                Ok(()) => println!("wrote wta hooks into {} (account {name})", s.display()),
+                Err(e) => eprintln!("skipped account {name}: {e}"),
+            }
+        }
+    }
+    Ok(())
+}
 
+/// Merge wta's status hooks (`<exe> status <state>`) into one Claude settings file.
+fn write_status_hooks(target: &std::path::Path, exe: &str) -> Result<()> {
     // Fail CLOSED: never clobber an existing settings.json we can't parse — it may
     // hold permissions.deny / env / model / non-wta hooks we'd silently destroy.
     let mut root: serde_json::Value = if target.exists() {
-        let bytes = std::fs::read(&target)?;
+        let bytes = std::fs::read(target)?;
         serde_json::from_slice(&bytes).with_context(|| {
             format!(
                 "{} exists but is not valid JSON — refusing to overwrite it. Fix or move it, then re-run.",
@@ -453,27 +474,48 @@ pub fn install_hooks(global: bool) -> Result<()> {
     }
     let hooks = hooks.as_object_mut().unwrap();
     for (event, state) in [("UserPromptSubmit", "running"), ("Notification", "needs_input"), ("Stop", "waiting")] {
-        let cmd = format!("{self_str} status {state}");
+        let sub = format!("status {state}");
+        let cmd = format!("{exe} {sub}");
         let arr = hooks.entry(event).or_insert_with(|| serde_json::json!([]));
         if !arr.is_array() {
             *arr = serde_json::json!([]);
         }
-        let list = arr.as_array_mut().unwrap();
-        let already = list.iter().any(|group| {
-            group
-                .get("hooks")
-                .and_then(|h| h.as_array())
-                .map(|hs| hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()) == Some(cmd.as_str())))
-                .unwrap_or(false)
-        });
-        if !already {
-            list.push(serde_json::json!({ "hooks": [{ "type": "command", "command": cmd }] }));
-        }
+        // a wta entry naming an old path is rewritten in place, not left beside ours
+        let group = serde_json::json!({ "hooks": [{ "type": "command", "command": cmd }] });
+        crate::selfpath::upsert_hook(arr.as_array_mut().unwrap(), &cmd, &sub, group);
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    atomic_write(&target, &serde_json::to_vec_pretty(&root)?)?;
-    println!("wrote wta hooks into {}", target.display());
+    atomic_write(target, &serde_json::to_vec_pretty(&root)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_status_hooks_rewrites_stale_path_and_keeps_others() {
+        let d = std::env::temp_dir().join(format!("wta-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let s = d.join("settings.json");
+        std::fs::write(
+            &s,
+            r#"{"model":"x","hooks":{"Stop":[{"hooks":[{"type":"command","command":"/gone/target/release/wta status waiting"},{"type":"command","command":"echo mine"}]}]}}"#,
+        )
+        .unwrap();
+        write_status_hooks(&s, "/opt/homebrew/bin/wta").unwrap();
+        write_status_hooks(&s, "/opt/homebrew/bin/wta").unwrap(); // idempotent
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&s).unwrap()).unwrap();
+        assert_eq!(v["model"], "x");
+        let stop = v["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert_eq!(stop[0]["hooks"][0]["command"], "/opt/homebrew/bin/wta status waiting");
+        assert_eq!(stop[0]["hooks"][1]["command"], "echo mine");
+        assert_eq!(v["hooks"]["Notification"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "/opt/homebrew/bin/wta status running");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
