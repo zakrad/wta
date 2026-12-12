@@ -35,6 +35,17 @@ All notable changes to **wta** are documented here. The format is based on
   an account's settings.json names a missing or non-executable binary, with the fix command.
 - **Stale guard hooks are found and fixed.** `wta doctor` checks each agent worktree's
   guard hook, and `wta install-hooks` rewrites it when it names an old path.
+- **Recreate keeps the agent's setup** — the dashboard's resume-failed `r` (recreate)
+  now keeps the saved command, `--safe`, account, tags, pin and parent.
+- **`wta resume <name>` works from any directory** and says `fresh conversation` when
+  the engine cannot continue. `review`/`handoff` prefer the local branch of the repo you
+  are in.
+- **Queued comments wait out a dialog** — an agent at a dialog keeps its queue (the
+  dash says so once) instead of moving the notes to `unsent/`.
+- **`install-hooks` removes dead wta hooks** (any `status …` entry whose binary is
+  gone). `wta doctor` no longer hangs on an engine that ignores `--version`.
+- Failed lookups no longer leave empty repo folders in `~/.wta/state`; old empty ones
+  are cleaned up.
 
 ## [0.4.4] — 2026-11-16
 
