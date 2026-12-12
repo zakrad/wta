@@ -200,7 +200,7 @@ fn main() -> anyhow::Result<()> {
         Command::Resume { task, fresh } => {
             worktree::resume(&task, fresh)?;
             let how = if fresh { "fresh conversation" } else { "continued" };
-            println!("resumed '{task}' ({how}) — attach with `wta attach {task}`");
+            println!("resumed '{}' ({how}) — attach with `wta attach {task}`", worktree::task_of(&task));
         }
         Command::Push { task, pr } => {
             let summary = worktree::push(&task, pr)?;
@@ -211,7 +211,7 @@ fn main() -> anyhow::Result<()> {
             println!("{summary}");
             if rm {
                 worktree::rm(&task, false)?;
-                println!("removed '{task}' (landed)");
+                println!("removed '{}' (landed)", worktree::task_of(&task));
             }
         }
         Command::Rm { task, force } => worktree::rm(&task, force)?,

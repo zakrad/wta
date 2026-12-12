@@ -689,7 +689,7 @@ fn decisions_prompt(base: &str, transcripts: &[PathBuf]) -> String {
 }
 
 pub fn review(spec: &str, by: Option<&str>, model: Option<&str>, effort: Option<&str>, decisions: bool) -> Result<()> {
-    let Located { root, task: builder, .. } = locate(spec)?;
+    let Located { root, task: builder, wt: builder_wt, .. } = locate_or_branch(spec)?;
     let builder: &str = &builder;
     // The reviewer is a new worktree, created from the cwd's repo — use the builder's.
     enter_repo(&root)?;
@@ -707,13 +707,8 @@ pub fn review(spec: &str, by: Option<&str>, model: Option<&str>, effort: Option<
     let _ = rm_in(&repo_id_of(&root), &root, &reviewer, true); // clear any prior review so re-review is clean
 
     let prompt = if decisions {
-        // The builder's own dir: an adopted agent lives where it was adopted from.
-        let repo = repo_id_of(&root);
-        let wt = match status::read_state(&repo, builder) {
-            Some(st) if st.adopted && !st.cwd.is_empty() => PathBuf::from(st.cwd),
-            _ => worktrees_dir(&root).join(builder),
-        };
-        decisions_prompt(&base, &crate::cost::transcripts_for(&wt))
+        // The builder's own dir (`locate` already took an adopted agent's cwd from its state).
+        decisions_prompt(&base, &crate::cost::transcripts_for(&builder_wt))
     } else {
         format!(
             "You are an INDEPENDENT code reviewer. Another agent wrote the changes on \
@@ -882,7 +877,7 @@ pub fn send(spec: &str, message: &str, json: bool) -> Result<()> {
 /// and any uncommitted work that did NOT come along), plus the caller's prompt.
 pub fn handoff(spec: &str, new: &str, agent_args: &[String]) -> Result<()> {
     validate_task(new)?;
-    let Located { root, task: from, .. } = locate(spec)?;
+    let Located { root, task: from, .. } = locate_or_branch(spec)?;
     let from: &str = &from;
     // The new agent is created from the cwd's repo — use the one `from` lives in.
     enter_repo(&root)?;
@@ -1891,6 +1886,14 @@ fn located_in(repo: &str, root: &Path, task: &str) -> Option<Located> {
     None
 }
 
+/// The bare task name of a `repo/task` spec (the spec itself when it has no repo part).
+pub fn task_of(spec: &str) -> &str {
+    match spec.split_once('/') {
+        Some((r, t)) if !r.is_empty() && !t.is_empty() => t,
+        _ => spec,
+    }
+}
+
 /// Find an agent by name for a CLI command, from any directory: the current repo's
 /// agent if it has one, else the ONE repo that has an agent of that name. `repo/task`
 /// picks the repo by its dir name (or repo id). Errors when the name is unknown (with
@@ -1947,10 +1950,43 @@ pub fn locate(spec: &str) -> Result<Located> {
         }
         1 => Ok(found.remove(0)),
         _ => {
-            let list: Vec<String> = found.iter().map(|l| format!("{}/{task}", repo_name(&l.root))).collect();
+            let pairs: Vec<(String, PathBuf)> = found.iter().map(|l| (l.repo.clone(), l.root.clone())).collect();
+            let list = ambiguous_labels(&pairs, task);
             bail!("'{task}' exists in several repos: {} — name one as <repo>/{task}", list.join(", "))
         }
     }
+}
+
+/// `locate`, but inside a repo also accept a bare branch with no agent left (e.g. `wta rm`
+/// kept an unmerged branch). `review` and `handoff` only need the branch.
+fn locate_or_branch(spec: &str) -> Result<Located> {
+    let err = match locate(spec) {
+        Ok(l) => return Ok(l),
+        Err(e) => e,
+    };
+    if !spec.contains('/') {
+        if let Ok(root) = repo_root() {
+            let branch = agent_branch(&root, spec);
+            if run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], Some(&root)).is_ok() {
+                let wt = worktrees_dir(&root).join(spec);
+                return Ok(Located { repo: repo_id_of(&root), root, wt, task: spec.to_string() });
+            }
+        }
+    }
+    Err(err)
+}
+
+/// `<repo>/<task>` labels for an ambiguous name. Two repos with the same dir name get
+/// their repo id instead, so each label is a spec `locate` accepts.
+fn ambiguous_labels(found: &[(String, PathBuf)], task: &str) -> Vec<String> {
+    found
+        .iter()
+        .map(|(id, root)| {
+            let name = repo_name(root);
+            let dup = found.iter().filter(|(_, r)| repo_name(r) == name).count() > 1;
+            if dup { format!("{id}/{task}") } else { format!("{name}/{task}") }
+        })
+        .collect()
 }
 
 /// The known name closest to a mistyped `input`: a prefix match, or an edit distance
@@ -2120,6 +2156,10 @@ fn sanitize_task(s: &str) -> String {
 /// Returns the bare task name (a `repo/task` spec loses its repo part).
 pub fn stop(task: &str) -> Result<String> {
     let l = locate(task)?;
+    // `locate` also finds an agent that only has a worktree: that one isn't running.
+    if status::read_state(&l.repo, &l.task).is_none() && !tmux::has_session(&tmux::session_name(&l.repo, &l.task)) {
+        bail!("'{}' isn't running", l.task);
+    }
     stop_session(&l.repo, &l.task)?;
     Ok(l.task)
 }
@@ -3599,6 +3639,36 @@ mod tests {
         assert_eq!(edit_distance("auth", "aut"), 1);
         assert_eq!(edit_distance("auth", "oauth"), 1);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn unknown_names_never_create_state() {
+        let dir = std::env::temp_dir().join(format!("wta-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let repo = "deadbeef";
+        let task = "nope-wta-test";
+        let e = stop_session(repo, task).unwrap_err().to_string();
+        assert!(e.contains("no such agent"), "{e}");
+        let e = rm_in(repo, &dir.join("repo"), task, false).unwrap_err().to_string();
+        assert!(e.contains("no such agent"), "{e}");
+        assert!(!dir.join("state").join(repo).join(format!("{task}.json")).exists());
+        let e = locate("nope-wta-test-xyz").err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("no such agent"), "{e}");
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_labels_use_repo_id_for_same_dir_names() {
+        let found = vec![
+            ("aaaa".to_string(), PathBuf::from("/w/api")),
+            ("bbbb".to_string(), PathBuf::from("/o/api")),
+            ("cccc".to_string(), PathBuf::from("/o/web")),
+        ];
+        assert_eq!(ambiguous_labels(&found, "x"), vec!["aaaa/x", "bbbb/x", "web/x"]);
+        assert_eq!(task_of("api/x"), "x");
+        assert_eq!(task_of("x"), "x");
     }
 
     #[test]

@@ -717,7 +717,9 @@ wta rm fix-auth --force # also discard uncommitted work / an unmerged branch
 - **From any directory** — `attach`, `stop`, `resume`, `send`, `wait`, `push`, `land`,
   `rm`, `loop`, `review`, `handoff`, `tag`, `pin` and `account use` find the agent by
   name in any repo. Inside a repo, its own agent wins. If two repos have an agent with
-  that name, use `<repo>/<task>` (e.g. `wta stop api/fix-auth`). A wrong name fails
+  that name, use `<repo>/<task>` (e.g. `wta stop api/fix-auth`); when two repos share
+  a dir name, the error lists the repo id to use instead. From outside its repo, an
+  agent is found through its state file. A wrong name fails
   with `no such agent: X` and a "did you mean" hint; it never creates a dashboard row.
 - **Persistence** — sessions survive closing the terminal and laptop sleep. A
   reboot ends them, but the worktrees remain; `Enter` (or `resume`) re-spawns and
