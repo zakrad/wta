@@ -199,8 +199,8 @@ fn main() -> anyhow::Result<()> {
         Command::Switch { client, session, dir } => worktree::switch_session(&client, &session, &dir)?,
         Command::Config { key, value } => config_cmd(key, value)?,
         Command::Resume { task, fresh } => {
-            worktree::resume(&task, fresh)?;
-            let how = if fresh { "fresh conversation" } else { "continued" };
+            let continued = worktree::resume(&task, fresh)?;
+            let how = if continued { "continued" } else { "fresh conversation" };
             println!("resumed '{}' ({how}) — attach with `wta attach {task}`", worktree::task_of(&task));
         }
         Command::Push { task, pr } => {

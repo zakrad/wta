@@ -1813,14 +1813,6 @@ pub fn list_branches() -> Result<Vec<String>> {
 
 /// Re-spawn an agent's session in its EXISTING worktree (its session was stopped
 /// or died). Reuses the branch + all uncommitted work.
-/// The repo id an existing worktree belongs to, derived from the worktree itself
-/// (its main repo via `--git-common-dir`) rather than the process cwd — so resume
-/// always recreates the EXACT session/state the agent was created under, no matter
-/// where wta is invoked from. This is what the dashboard's global resume depends on.
-fn repo_of_worktree(wt: &Path) -> Option<String> {
-    main_root_of(wt).map(|root| repo_id_of(&root))
-}
-
 /// Re-spawn an agent's tmux session in its existing worktree under an EXPLICIT repo id
 /// — no dependence on the current directory, so the session name + WTA_REPO + state
 /// exactly match what the dashboard row already tracks (fixes resume across repos and
@@ -1874,13 +1866,15 @@ pub fn resume_note(repo: &str, task: &str, fresh: bool) -> Option<String> {
 }
 
 /// CLI resume: resume, then print the fresh-start note (if any) once it worked.
-fn resume_cli(repo: &str, task: &str, wt: &Path, fresh: bool) -> Result<()> {
+/// Returns whether the conversation was continued (false = it started fresh).
+fn resume_cli(repo: &str, task: &str, wt: &Path, fresh: bool) -> Result<bool> {
     let note = resume_note(repo, task, fresh);
     resume_session(repo, task, wt, fresh)?;
+    let continued = !fresh && note.is_none();
     if let Some(n) = note {
         eprintln!("{n}");
     }
-    Ok(())
+    Ok(continued)
 }
 
 /// A resumed session that died right after launch. Carries the pane's last output so
@@ -1979,57 +1973,31 @@ fn resume_session_with(
     Ok(())
 }
 
-/// Resume the agent living at worktree `wt`, resolving its repo id from the worktree
-/// (falling back to the cwd repo). Used by CLI resume-by-path.
-pub fn resume_at(task: &str, wt: &Path, fresh: bool) -> Result<()> {
-    if !wt.exists() {
-        bail!("no worktree at {} to resume", wt.display());
-    }
-    let repo = repo_of_worktree(wt)
-        .or_else(|| repo_id().ok())
-        .context("cannot resolve the repo for this worktree")?;
-    resume_cli(&repo, task, wt, fresh)
+/// Resume by name, from any directory (`locate`: the current repo's agent first, else
+/// the one repo that has it; `repo/task` names the repo). An ADOPTED agent resumes in
+/// its registered dir, a normal one in its `.agents/<task>` worktree.
+/// `fresh` drops the continue flag (new conversation, same worktree).
+/// Returns whether the conversation was continued (false = it started fresh).
+pub fn resume(task: &str, fresh: bool) -> Result<bool> {
+    let l = locate(task)?;
+    let wt = resume_dir(&l, status::read_state(&l.repo, &l.task).as_ref());
+    resume_cli(&l.repo, &l.task, &wt, fresh)
 }
 
-/// Resume by task name (looks up the worktree under the current repo). For an ADOPTED
-/// agent the worktree is the registered dir, not `.agents/<task>`, so use that.
-/// `fresh` drops the continue flag (new conversation, same worktree).
-pub fn resume(task: &str, fresh: bool) -> Result<()> {
-    // `repo/task` names the repo outright (see `locate`).
-    if task.contains('/') {
-        let l = locate(task)?;
-        return resume_session(&l.repo, &l.task, &l.wt, fresh);
-    }
-    let root = repo_root()?;
-    let repo = repo_id_of(&root);
-    if let Some(st) = status::read_state(&repo, task) {
+/// The dir to resume a located agent in: an adopted agent's registered dir, else its
+/// `.agents/<task>` worktree when that exists, else what `locate` found.
+fn resume_dir(l: &Located, st: Option<&status::AgentState>) -> PathBuf {
+    if let Some(st) = st {
         if st.adopted && !st.cwd.is_empty() {
-            return resume_cli(&repo, task, Path::new(&st.cwd), fresh);
-        }
-    } else {
-        // The current dir's repo has no such agent — it may live in another repo (you ran
-        // `wta resume <task>` from the wrong dir). If exactly one repo has this task, use
-        // it, so resume-by-name isn't hostage to which directory you happen to be in.
-        let matches: Vec<status::AgentState> = status::read_all_states()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.task == task)
-            .collect();
-        if matches.len() == 1 {
-            let st = &matches[0];
-            let wt = if !st.cwd.is_empty() {
-                PathBuf::from(&st.cwd)
-            } else {
-                worktrees_dir(&root).join(task)
-            };
-            return resume_cli(&st.repo, task, &wt, fresh);
-        } else if matches.len() > 1 {
-            let repos: Vec<String> = matches.iter().map(|s| s.repo.clone()).collect();
-            bail!("'{task}' exists in several repos ({}) — resume it from that repo's directory, as <repo>/{task}, or via `wta dash`", repos.join(", "));
+            return PathBuf::from(&st.cwd);
         }
     }
-    let wt = worktrees_dir(&root).join(task);
-    resume_at(task, &wt, fresh)
+    let wt = worktrees_dir(&l.root).join(&l.task);
+    if wt.exists() {
+        wt
+    } else {
+        l.wt.clone()
+    }
 }
 
 /// An agent found by name for a CLI command (see `locate`).
@@ -2127,21 +2095,27 @@ pub fn locate(spec: &str) -> Result<Located> {
 
 /// `locate`, but inside a repo also accept a bare branch with no agent left (e.g. `wta rm`
 /// kept an unmerged branch). `review` and `handoff` only need the branch.
+/// A bare name the cwd repo has no agent for but DOES have a local branch for means that
+/// branch — not a same-named agent in another repo.
 fn locate_or_branch(spec: &str) -> Result<Located> {
-    let err = match locate(spec) {
-        Ok(l) => return Ok(l),
-        Err(e) => e,
-    };
     if !spec.contains('/') {
-        if let Ok(root) = repo_root() {
-            let branch = agent_branch(&root, spec);
-            if run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], Some(&root)).is_ok() {
-                let wt = worktrees_dir(&root).join(spec);
-                return Ok(Located { repo: repo_id_of(&root), root, wt, task: spec.to_string() });
-            }
+        if let Some(l) = repo_root().ok().and_then(|root| leftover_branch(&root, spec)) {
+            return Ok(l);
         }
     }
-    Err(err)
+    locate(spec)
+}
+
+/// The local branch of `task` in the repo at `root` when that repo has no agent of that
+/// name (a leftover branch), as a `Located`. `None` if there is an agent or no branch.
+fn leftover_branch(root: &Path, task: &str) -> Option<Located> {
+    if located_in(&repo_id_of(root), root, task).is_some() {
+        return None;
+    }
+    let branch = agent_branch(root, task);
+    run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], Some(root)).ok()?;
+    let wt = worktrees_dir(root).join(task);
+    Some(Located { repo: repo_id_of(root), root: root.to_path_buf(), wt, task: task.to_string() })
 }
 
 /// `<repo>/<task>` labels for an ambiguous name. Two repos with the same dir name get
@@ -3836,6 +3810,7 @@ mod tests {
         let root = std::fs::canonicalize(&repo).unwrap();
 
         // A Claude transcript for the repo root, at the encoded-path project dir.
+        let old_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &home);
         let enc: String = root
             .to_string_lossy()
@@ -3856,7 +3831,10 @@ mod tests {
         adopt_core("mine", &root).unwrap();
         assert!(adopt_candidates(&root).is_empty(), "adopted dir should be skipped");
 
-        std::env::remove_var("HOME");
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3936,9 +3914,9 @@ mod tests {
         git(&["worktree", "add", "-q", "-b", "task1", wt.to_str().unwrap()], &dir);
 
         let main_id = repo_id_of(&dir);
-        assert_eq!(repo_of_worktree(&wt).as_deref(), Some(main_id.as_str()));
+        assert_eq!(main_root_of(&wt).map(|r| repo_id_of(&r)).as_deref(), Some(main_id.as_str()));
         // NOT the worktree's own id (the bug: deriving repo from the wrong path)
-        assert_ne!(repo_of_worktree(&wt), Some(repo_id_of(&wt)));
+        assert_ne!(main_root_of(&wt).map(|r| repo_id_of(&r)), Some(repo_id_of(&wt)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4167,19 +4145,19 @@ mod tests {
     #[test]
     fn saved_launch_round_trips_through_state() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home = std::env::temp_dir().join(format!("wta-launch-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        let old_home = std::env::var_os("HOME");
-        std::env::set_var("HOME", &home);
+        let dir = std::env::temp_dir().join(format!("wta-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
         std::env::remove_var("WTA_AGENT_CMD");
         std::env::remove_var("WTA_SKIP_PERMISSIONS");
         std::env::remove_var("WTA_AGENT_RESUME_ARGS");
-        let (repo, task) = ("/tmp/wta-test-repo", "t1");
+        let (repo, task) = ("deadbeef", "t1");
         status::update(repo, task, |s| {
             s.agent_cmd = Some(toks("codex -m o3"));
             s.skip_permissions = Some(false);
         })
         .unwrap();
+        assert!(dir.join("state").join(repo).join("t1.json").exists());
         // a hook write over it keeps both fields
         status::record(repo, task, "exited", "/x").unwrap();
         let st = status::read_state(repo, task).unwrap();
@@ -4193,11 +4171,122 @@ mod tests {
         status::update(repo, task, |s| s.agent_cmd = Some(toks("gemini"))).unwrap();
         assert!(resume_note(repo, task, false).unwrap().contains("'gemini'"));
         assert_eq!(resume_note(repo, task, true), None);
-        match old_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_dir_prefers_adopted_cwd_then_worktree() {
+        let dir = std::env::temp_dir().join(format!("wta-resdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        let l = Located { repo: "deadbeef".into(), root: root.clone(), wt: dir.join("cwd"), task: "t".into() };
+        let mut st = status::AgentState { cwd: dir.join("adopted").to_string_lossy().into(), ..Default::default() };
+        // no worktree dir: what locate found
+        assert_eq!(resume_dir(&l, None), dir.join("cwd"));
+        std::fs::create_dir_all(worktrees_dir(&root).join("t")).unwrap();
+        assert_eq!(resume_dir(&l, Some(&st)), worktrees_dir(&root).join("t"));
+        st.adopted = true;
+        assert_eq!(resume_dir(&l, Some(&st)), dir.join("adopted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_unknown_name_says_no_such_agent() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wta-resunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let old_sock = std::env::var_os("WTA_TMUX_SOCKET");
+        std::env::set_var("WTA_TMUX_SOCKET", format!("wta-test-{}", std::process::id()));
+        let e = resume("nope-wta-test-xyz", false).unwrap_err().to_string();
+        assert!(e.contains("no such agent"), "{e}");
+        match old_sock {
+            Some(v) => std::env::set_var("WTA_TMUX_SOCKET", v),
+            None => std::env::remove_var("WTA_TMUX_SOCKET"),
         }
-        let _ = std::fs::remove_dir_all(&home);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_target_resolves_from_outside_any_repo() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Restore the process cwd even if an assert fails.
+        struct Cwd(PathBuf);
+        impl Drop for Cwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("wta-resout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.join("wta")));
+        let old_sock = std::env::var_os("WTA_TMUX_SOCKET");
+        std::env::set_var("WTA_TMUX_SOCKET", format!("wta-test-{}", std::process::id()));
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).output().unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let wt = worktrees_dir(&root).join("t-out");
+        std::fs::create_dir_all(&wt).unwrap();
+        let repo = repo_id_of(&root);
+        status::record(&repo, "t-out", "exited", &wt.to_string_lossy()).unwrap();
+        let guard = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&outside).unwrap();
+        assert!(repo_root().is_err(), "test cwd must be outside any git repo");
+        // the old bare-name path bailed here with "not inside a git repo"
+        let l = locate("t-out").expect("agent found from a non-repo dir");
+        assert_eq!((l.repo.as_str(), l.task.as_str()), (repo.as_str(), "t-out"));
+        assert_eq!(resume_dir(&l, status::read_state(&l.repo, &l.task).as_ref()), wt);
+        drop(guard);
+        match old_sock {
+            Some(v) => std::env::set_var("WTA_TMUX_SOCKET", v),
+            None => std::env::remove_var("WTA_TMUX_SOCKET"),
+        }
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftover_branch_only_without_an_agent_here() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wta-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.join("wta")));
+        let old_sock = std::env::var_os("WTA_TMUX_SOCKET");
+        std::env::set_var("WTA_TMUX_SOCKET", format!("wta-test-{}", std::process::id()));
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("f"), "x").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+        // no branch: nothing (cross-repo lookup takes over)
+        assert!(leftover_branch(&root, "y").is_none());
+        git(&["branch", &branch_name("y")]);
+        let l = leftover_branch(&root, "y").expect("local branch");
+        assert_eq!((l.repo.as_str(), l.task.as_str()), (repo_id_of(&root).as_str(), "y"));
+        // an agent of that name here wins over the bare branch
+        status::record(&repo_id_of(&root), "y", "exited", &root.to_string_lossy()).unwrap();
+        assert!(leftover_branch(&root, "y").is_none());
+        match old_sock {
+            Some(v) => std::env::set_var("WTA_TMUX_SOCKET", v),
+            None => std::env::remove_var("WTA_TMUX_SOCKET"),
+        }
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
