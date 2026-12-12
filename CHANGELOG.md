@@ -6,6 +6,7 @@ All notable changes to **wta** are documented here. The format is based on
 
 ## Unreleased
 
+### Fixed
 - **Safe remove** — `wta rm` (and dashboard `D`) without force now refuses an agent
   with uncommitted files or unmerged, unpushed commits BEFORE it kills the session or
   runs `teardown.sh`, so answering `n` to the force prompt leaves the agent running.
@@ -13,8 +14,6 @@ All notable changes to **wta** are documented here. The format is based on
   `compare --keep` still removes a loser with commits, and keeps its branch.
 - **`wta review --replace`** — `wta review` no longer discards an existing
   `review-<builder>` that is running or has uncommitted work or commits unless you pass `--replace`.
-## [Unreleased]
-### Fixed
 - **Resume keeps the agent's command** — `wta resume`, `Enter`, account moves and
   `supervise --failover` now relaunch the engine/role/model/effort and `--safe` the
   agent was started with. Codex resumes with `resume --last`; engines with no known
@@ -28,6 +27,14 @@ All notable changes to **wta** are documented here. The format is based on
   under `~/.wta/state/<repo>/comments/`. `S` in the Diff tab sends it now, even if
   the agent is not ready (never into a ▲ dialog; notes whose send fails are kept in
   `comments/unsent/`).
+- **Hooks survive upgrades.** Hooks, the guard hook, `cron` and the tmux keys now use
+  the `wta` on PATH (e.g. `/opt/homebrew/bin/wta`) when it is the same binary, not the
+  versioned Cellar or `target/` path. `wta install-hooks` rewrites stale wta entries
+  (and `--global` also fixes account settings).
+- **`wta doctor` flags broken hooks** — FAIL when a wta hook in `~/.claude`, the repo or
+  an account's settings.json names a missing or non-executable binary, with the fix command.
+- **Stale guard hooks are found and fixed.** `wta doctor` checks each agent worktree's
+  guard hook, and `wta install-hooks` rewrites it when it names an old path.
 
 ## [0.4.4] — 2026-11-16
 

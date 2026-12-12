@@ -278,7 +278,7 @@ fn dispatch(r: &Routine) -> Result<String> {
         bail!("repo path is gone: {}", repo.display());
     }
     let task = format!("{}-{}", r.name, now_unix());
-    let exe = std::env::current_exe().context("cannot resolve wta binary path")?;
+    let exe = start_exe().context("cannot resolve wta binary path")?;
     let mut cmd = std::process::Command::new(exe);
     // Null stdin so a setup.sh that reads stdin gets EOF instead of blocking when the
     // scheduler runs in a terminal. The spawned agent gets its own pty from tmux, so
@@ -294,9 +294,18 @@ fn dispatch(r: &Routine) -> Result<String> {
     Ok(task)
 }
 
+/// The wta path to run, resolved once: a `brew upgrade` deletes the old Cellar binary
+/// while `cron start` runs, and then it can no longer be matched to the PATH entry.
+static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+fn start_exe() -> Option<PathBuf> {
+    EXE.get_or_init(crate::selfpath::stable_exe).clone()
+}
+
 /// Run the scheduler loop in the foreground, checking every `interval` seconds.
 pub fn start(interval: u64) -> Result<()> {
     let interval = interval.max(5);
+    let _ = start_exe(); // resolve now, while our binary still exists
     let n = load()?.len();
     println!("wta cron: scheduling {n} routine(s), checking every {}s — Ctrl-C to stop", interval);
     loop {
