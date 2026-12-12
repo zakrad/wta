@@ -260,6 +260,7 @@ struct App {
     folded: HashSet<String>,  // "<repo>/<parent>" groups folded with `z`
     comments: HashMap<String, Vec<String>>, // session -> diff review notes waiting for the agent to be ready
     comments_loaded: HashSet<String>, // sessions whose persisted queue (status::read_comments) is loaded
+    dialog_warned: HashSet<String>, // sessions told once that a dialog holds their queued comments
     diff_cursor: usize,       // Diff tab: the line a `C` comment attaches to (index into diff_text lines)
     tab: Tab,
     modal: Modal,
@@ -406,6 +407,7 @@ impl App {
             folded: HashSet::new(),
             comments: HashMap::new(),
             comments_loaded: HashSet::new(),
+            dialog_warned: HashSet::new(),
             diff_cursor: 0,
             tab: Tab::Preview,
             modal: Modal::None,
@@ -1812,16 +1814,22 @@ fn deliver_comments(app: &mut App) {
         .map(|r| (r.session.clone(), r.repo.clone(), r.task.clone()))
         .collect();
     for (session, repo, task) in ready {
-        // a dialog on screen: skip this tick and keep the queue (same check as `S`)
+        // a dialog on screen: skip this tick and keep the queue (same check as `S`).
+        // Say so once per dialog, not every tick.
         if at_dialog(&session) {
+            if app.dialog_warned.insert(session.clone()) {
+                app.set_err(format!("'{task}' is at a dialog — answer it first; its comments stay queued"));
+            }
             continue;
         }
+        app.dialog_warned.remove(&session);
         send_comments(app, &session, &repo, &task);
     }
     // a row that is gone drops out of memory; its file stays (removed with its state)
     let live: HashSet<&str> = app.all_rows.iter().map(|r| r.session.as_str()).collect();
     app.comments.retain(|k, _| live.contains(k.as_str()));
     app.comments_loaded.retain(|k| live.contains(k.as_str()));
+    app.dialog_warned.retain(|k| live.contains(k.as_str()));
 }
 
 /// Add one note to an agent's queue, in memory and in its sidecar file (so a dash
@@ -1881,38 +1889,63 @@ fn send_comments(app: &mut App, session: &str, repo: &str, task: &str) -> bool {
     }
     // clear before sending, so a second dash can't send them twice
     let _ = status::write_comments(repo, task, &[]);
-    match tmux::send_text(session, &comments_message(&notes)) {
-        Ok(_) => {
-            status::mark_prompt_sent(repo, task);
-            app.set_info(format!("sent {} comment(s) → {task}", notes.len()));
+    let res = tmux::send_text(session, &comments_message(&notes));
+    let n = notes.len();
+    match settle_comments(repo, task, &notes, res) {
+        Settled::Sent => app.set_info(format!("sent {n} comment(s) → {task}")),
+        Settled::Requeued(q) => {
+            app.comments.insert(session.to_string(), q);
+            app.set_err(format!("'{task}' is at a dialog — answer it first; its comments stay queued"));
         }
-        // stopped before typing (a dialog came up): nothing landed, so the notes go
-        // back in the queue for the next try
-        Err(e) if e.downcast_ref::<tmux::NotTyped>().is_some() => match requeue_comments(repo, task, &notes) {
-            Ok(q) => {
-                app.comments.insert(session.to_string(), q);
-                app.set_err(format!("'{task}' is at a dialog — answer it first; its comments stay queued"));
-            }
-            Err(e) => app.set_err(format!(
-                "{} comment(s) for '{task}' not sent and not re-queued ({e:#}) — notes: {}",
-                notes.len(),
-                comments_message(&notes)
-            )),
-        },
-        // no automatic retry: the text may already sit in the agent's input box, and a
-        // retry would type it twice — keep the notes aside (not re-queued) and say where
-        Err(e) => {
-            let kept = match status::save_unsent_comments(repo, task, &notes) {
-                Ok(p) => format!("notes kept in {}", p.display()),
-                Err(_) => format!("notes: {}", comments_message(&notes)),
+        Settled::Lost(e) => app.set_err(format!(
+            "{n} comment(s) for '{task}' not sent and not re-queued ({e:#}) — notes: {}",
+            comments_message(&notes)
+        )),
+        Settled::Unsent(e, kept) => {
+            let kept = match kept {
+                Some(p) => format!("notes kept in {}", p.display()),
+                None => format!("notes: {}", comments_message(&notes)),
             };
             app.set_err(format!(
-                "{} comment(s) for '{task}' not submitted ({e}) — attach (↵) to check its input; {kept}",
-                notes.len()
+                "{n} comment(s) for '{task}' not submitted ({e}) — attach (↵) to check its input; {kept}"
             ))
         }
     }
     true
+}
+
+/// What became of notes after `send_text` returned `res`.
+#[derive(Debug)]
+enum Settled {
+    Sent,
+    /// stopped before typing: back at the queue head (the new queue)
+    Requeued(Vec<String>),
+    /// stopped before typing, but the re-queue write failed
+    Lost(anyhow::Error),
+    /// failed, maybe after typing: kept aside (in this file, if it could be saved)
+    Unsent(anyhow::Error, Option<std::path::PathBuf>),
+}
+
+/// Act on the send result for notes already cleared from the queue file.
+fn settle_comments(repo: &str, task: &str, notes: &[String], res: Result<bool>) -> Settled {
+    match res {
+        Ok(_) => {
+            status::mark_prompt_sent(repo, task);
+            Settled::Sent
+        }
+        // stopped before typing (a dialog came up): nothing landed, so the notes go
+        // back in the queue for the next try
+        Err(e) if e.downcast_ref::<tmux::NotTyped>().is_some() => match requeue_comments(repo, task, notes) {
+            Ok(q) => Settled::Requeued(q),
+            Err(e) => Settled::Lost(e),
+        },
+        // no automatic retry: the text may already sit in the agent's input box, and a
+        // retry would type it twice — keep the notes aside (not re-queued)
+        Err(e) => {
+            let kept = status::save_unsent_comments(repo, task, notes).ok();
+            Settled::Unsent(e, kept)
+        }
+    }
 }
 
 /// Put notes that were not typed back at the head of the queue file, ahead of any
@@ -4649,6 +4682,32 @@ mod tests {
         assert_eq!(status::read_comments("t", "feat"), want);
         // nothing was moved aside as unsent
         assert!(!dir.join("state").join("t").join("comments").join("unsent").exists());
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_result_decides_requeue_or_unsent() {
+        let dir = std::env::temp_dir().join(format!("wta-dash-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let unsent = dir.join("state").join("t").join("comments").join("unsent");
+        let notes = vec!["a.rs:1: fix".to_string()];
+        // stopped before typing: back in the queue, nothing aside
+        let res: Result<bool> = Err(tmux::NotTyped("send aborted: at a dialog".into()).into());
+        assert!(matches!(settle_comments("t", "feat", &notes, res), Settled::Requeued(q) if q == notes));
+        assert_eq!(status::read_comments("t", "feat"), notes);
+        assert!(!unsent.exists());
+        // failed maybe after typing: kept aside, not re-queued
+        status::write_comments("t", "feat", &[]).unwrap();
+        let res: Result<bool> = Err(anyhow::anyhow!("did not echo typed text"));
+        assert!(matches!(settle_comments("t", "feat", &notes, res), Settled::Unsent(_, Some(_))));
+        assert!(status::read_comments("t", "feat").is_empty());
+        assert!(unsent.exists());
+        // sent: the queue stays empty
+        status::write_comments("t", "feat", &[]).unwrap();
+        assert!(matches!(settle_comments("t", "feat", &notes, Ok(true)), Settled::Sent));
+        assert!(status::read_comments("t", "feat").is_empty());
         status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }

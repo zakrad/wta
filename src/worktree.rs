@@ -547,6 +547,16 @@ pub fn new_like(task: &str, base: Option<&str>, prev: Option<&status::AgentState
     new_impl(task, &[], base, None, prev)
 }
 
+/// The launch for a new agent: a recreate keeps the old agent's (old state without
+/// one → env); a fresh agent takes the env's.
+fn launch_for(prev: Option<&status::AgentState>) -> Launch {
+    if prev.is_some() {
+        Launch::for_agent(prev)
+    } else {
+        Launch::from_env()
+    }
+}
+
 /// The settings a recreated agent takes over from the one it replaces.
 fn carry_over(prev: &status::AgentState, s: &mut status::AgentState) {
     s.account = prev.account.clone().filter(|a| !a.is_empty() && a != "default");
@@ -664,8 +674,7 @@ fn new_impl(
     let _ = status::record_base(&repo, task, &resolved_base);
     // persist the agent CLI basename so the dashboard can screen-manifest-detect the
     // status of non-Claude agents (which don't report state via hooks)
-    // a recreate keeps the old agent's launch (old state without one → env)
-    let launch = if prev.is_some() { Launch::for_agent(prev) } else { Launch::from_env() };
+    let launch = launch_for(prev);
     if !launch.prog().is_empty() {
         let _ = status::record_engine(&repo, task, launch.prog());
     }
@@ -4121,6 +4130,28 @@ mod tests {
         let prev = status::AgentState { account: Some("default".into()), ..Default::default() };
         carry_over(&prev, &mut s);
         assert_eq!(s.account, None);
+    }
+
+    #[test]
+    fn recreate_keeps_saved_launch_and_safe() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("WTA_AGENT_CMD", "claude");
+        std::env::remove_var("WTA_SKIP_PERMISSIONS");
+        let prev = status::AgentState {
+            agent_cmd: Some(toks("claude --model opus")),
+            skip_permissions: Some(false),
+            ..Default::default()
+        };
+        let l = launch_for(Some(&prev));
+        assert_eq!(l.cmd, toks("claude --model opus"));
+        assert!(!l.skip_perms, "a --safe agent stays safe when recreated");
+        assert!(!l.argv(&[]).contains(&"--dangerously-skip-permissions".to_string()));
+        // old state without a saved launch, and a fresh agent: the env's
+        let l = launch_for(Some(&status::AgentState::default()));
+        assert_eq!((l.cmd, l.skip_perms), (toks("claude"), true));
+        let l = launch_for(None);
+        assert_eq!((l.cmd, l.skip_perms), (toks("claude"), true));
+        std::env::remove_var("WTA_AGENT_CMD");
     }
 
     #[test]
