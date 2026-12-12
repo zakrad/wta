@@ -24,6 +24,10 @@ All notable changes to **wta** are documented here. The format is based on
 - **`WTA_HINT_BAR=0` / `hint_bar off` no longer drops** the in-session keys
   (PgUp, Alt-[ ] o y s); it hides only the bar. `wta doctor` notes that these keys
   exist only on the dedicated server.
+- **Queued diff comments survive a dash restart** — the `C` queue is saved per agent
+  under `~/.wta/state/<repo>/comments/`. `S` in the Diff tab sends it now, even if
+  the agent is not ready (never into a ▲ dialog; notes whose send fails are kept in
+  `comments/unsent/`).
 
 ## [0.4.4] — 2026-11-16
 

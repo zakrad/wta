@@ -259,6 +259,7 @@ struct App {
     filter: String,           // `/` filter terms (empty = show all)
     folded: HashSet<String>,  // "<repo>/<parent>" groups folded with `z`
     comments: HashMap<String, Vec<String>>, // session -> diff review notes waiting for the agent to be ready
+    comments_loaded: HashSet<String>, // sessions whose persisted queue (status::read_comments) is loaded
     diff_cursor: usize,       // Diff tab: the line a `C` comment attaches to (index into diff_text lines)
     tab: Tab,
     modal: Modal,
@@ -404,6 +405,7 @@ impl App {
             filter: String::new(),
             folded: HashSet::new(),
             comments: HashMap::new(),
+            comments_loaded: HashSet::new(),
             diff_cursor: 0,
             tab: Tab::Preview,
             modal: Modal::None,
@@ -1204,11 +1206,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                     let (session, task) = (session.clone(), task.clone());
                     let line = comment_line(loc, code, &note);
                     app.modal = Modal::None;
-                    if !note.is_empty() {
-                        app.comments.entry(session).or_default().push(line);
+                    if !note.is_empty() && queue_comment(app, &session, &task, line) {
                         let n = app.comments.values().map(|v| v.len()).sum::<usize>();
                         app.set_info(format!(
-                            "comment queued for '{task}' — sent when it is ● ready ({n} pending)"
+                            "comment queued for '{task}' — sent when it is ● ready, S sends now ({n} pending)"
                         ));
                         deliver_comments(app);
                     }
@@ -1424,6 +1425,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         }
         KeyCode::Char('=') => open_compare(app),
         KeyCode::Char('C') => open_comment(app),
+        KeyCode::Char('S') => send_comments_now(app),
         KeyCode::Esc if app.scrollback.is_some() => {
             app.scrollback = None; // leave Preview scroll mode, back to live output
             app.scroll = 0;
@@ -1801,41 +1803,128 @@ fn open_comment(app: &mut App) {
 /// Send queued diff comments to every agent that is ● ready (one message per agent, so
 /// the notes arrive together). Agents still working keep theirs queued until ready.
 fn deliver_comments(app: &mut App) {
+    load_comments(app);
     if app.comments.is_empty() {
         return;
     }
-    let ready: Vec<(String, String)> = app
+    let ready: Vec<(String, String, String)> = app
         .all_rows
         .iter()
         .filter(|r| r.alive && r.status == Status::Ready && app.comments.contains_key(&r.session))
-        .map(|r| (r.session.clone(), r.task.clone()))
+        .map(|r| (r.session.clone(), r.repo.clone(), r.task.clone()))
         .collect();
-    for (session, task) in ready {
-        let notes = app.comments.remove(&session).unwrap_or_default();
-        let msg = if notes.len() == 1 {
-            format!("Review comment on your diff — {}", notes[0])
-        } else {
-            let list: Vec<String> = notes.iter().enumerate().map(|(i, n)| format!("({}) {n}", i + 1)).collect();
-            format!("Review comments on your diff — {}", list.join("  "))
-        };
-        match tmux::send_text(&session, &msg) {
-            Ok(_) => {
-                if let Some(r) = app.all_rows.iter().find(|r| r.session == session) {
-                    status::mark_prompt_sent(&r.repo, &r.task);
-                }
-                app.set_info(format!("sent {} comment(s) → {task}", notes.len()));
-            }
-            // no automatic retry: the text may already sit in the agent's input box, and a
-            // retry would type it twice — say so and let the user check
-            Err(e) => app.set_err(format!(
-                "{} comment(s) for '{task}' not submitted ({e}) — attach (↵) to check its input",
-                notes.len()
-            )),
-        }
+    for (session, repo, task) in ready {
+        send_comments(app, &session, &repo, &task);
     }
-    // an agent that is gone can't receive them
+    // a row that is gone drops out of memory; its file stays (removed with its state)
     let live: HashSet<&str> = app.all_rows.iter().map(|r| r.session.as_str()).collect();
     app.comments.retain(|k, _| live.contains(k.as_str()));
+    app.comments_loaded.retain(|k| live.contains(k.as_str()));
+}
+
+/// Add one note to an agent's queue, in memory and in its sidecar file (so a dash
+/// that quits or crashes before the agent is ready doesn't lose it).
+/// Returns false (and says why) if it could not be saved.
+fn queue_comment(app: &mut App, session: &str, task: &str, line: String) -> bool {
+    let Some(repo) = app.all_rows.iter().find(|r| r.session == session).map(|r| r.repo.clone()) else {
+        app.set_err(format!("'{task}' is gone — comment not queued"));
+        return false;
+    };
+    // re-read the file: another dash may have queued or sent notes since we loaded
+    let mut notes = status::read_comments(&repo, task);
+    notes.push(line);
+    if let Err(e) = status::write_comments(&repo, task, &notes) {
+        app.set_err(format!("comment not queued — could not save it ({e:#})"));
+        return false;
+    }
+    app.comments.insert(session.to_string(), notes);
+    true
+}
+
+/// Load each agent's persisted comment queue the first time its row shows up.
+fn load_comments(app: &mut App) {
+    let fresh: Vec<(String, String, String)> = app
+        .all_rows
+        .iter()
+        .filter(|r| !app.comments_loaded.contains(&r.session))
+        .map(|r| (r.session.clone(), r.repo.clone(), r.task.clone()))
+        .collect();
+    for (session, repo, task) in fresh {
+        let notes = status::read_comments(&repo, &task);
+        if !notes.is_empty() {
+            app.comments.insert(session.clone(), notes);
+        }
+        app.comments_loaded.insert(session);
+    }
+}
+
+/// The one message an agent gets for its queued notes.
+fn comments_message(notes: &[String]) -> String {
+    if notes.len() == 1 {
+        format!("Review comment on your diff — {}", notes[0])
+    } else {
+        let list: Vec<String> = notes.iter().enumerate().map(|(i, n)| format!("({}) {n}", i + 1)).collect();
+        format!("Review comments on your diff — {}", list.join("  "))
+    }
+}
+
+/// Send one agent's queued notes now and clear its queue (memory + file).
+/// Returns false if the file held no notes (another dash sent or cleared them).
+fn send_comments(app: &mut App, session: &str, repo: &str, task: &str) -> bool {
+    // the file is the truth: another dash may have sent them already
+    let notes = status::read_comments(repo, task);
+    app.comments.remove(session);
+    if notes.is_empty() {
+        return false;
+    }
+    // clear before sending, so a second dash can't send them twice
+    let _ = status::write_comments(repo, task, &[]);
+    match tmux::send_text(session, &comments_message(&notes)) {
+        Ok(_) => {
+            status::mark_prompt_sent(repo, task);
+            app.set_info(format!("sent {} comment(s) → {task}", notes.len()));
+        }
+        // no automatic retry: the text may already sit in the agent's input box, and a
+        // retry would type it twice — keep the notes aside (not re-queued) and say where
+        Err(e) => {
+            let kept = match status::save_unsent_comments(repo, task, &notes) {
+                Ok(p) => format!("notes kept in {}", p.display()),
+                Err(_) => format!("notes: {}", comments_message(&notes)),
+            };
+            app.set_err(format!(
+                "{} comment(s) for '{task}' not submitted ({e}) — attach (↵) to check its input; {kept}",
+                notes.len()
+            ))
+        }
+    }
+    true
+}
+
+/// `S` in the Diff tab — send the selected agent's queued comments now, ready or not.
+fn send_comments_now(app: &mut App) {
+    if app.tab != Tab::Diff {
+        app.set_err("S sends queued diff comments — press tab for the Diff");
+        return;
+    }
+    let Some(r) = app.selected().cloned() else { return };
+    if !app.comments.contains_key(&r.session) {
+        app.set_err(format!("no comments queued for '{}' — C adds one", r.task));
+        return;
+    }
+    if !r.alive {
+        app.set_err(format!("'{}' is not running — resume it first; its comments stay queued", r.task));
+        return;
+    }
+    // ▲ is a permission/trust dialog: typed digits would pick its options
+    let at_dialog = r.status == Status::NeedsInput
+        || tmux::capture(&r.session).map(|p| tmux::looks_interactive_dialog(&p)).unwrap_or(false);
+    if at_dialog {
+        app.set_err(format!("'{}' is at a dialog — answer it first; its comments stay queued", r.task));
+        return;
+    }
+    if !send_comments(app, &r.session, &r.repo, &r.task) {
+        app.set_info(format!("no comments queued for '{}' (already sent)", r.task));
+    }
 }
 
 /// Board column for a row: 0 working · 1 needs you · 2 ready · 3 merged · 4 stopped.
@@ -3536,7 +3625,7 @@ fn render_right(f: &mut Frame, app: &mut App, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
-    let tabs = Tabs::new(vec!["Preview", if app.tab == Tab::Diff { "Diff · ⇧↑↓ line · C comment" } else { "Diff" }])
+    let tabs = Tabs::new(vec!["Preview", if app.tab == Tab::Diff { "Diff · ⇧↑↓ line · C comment · S send now" } else { "Diff" }])
         .select(if app.tab == Tab::Preview { 0 } else { 1 })
         .style(Style::default().fg(Color::DarkGray))
         .highlight_style(
@@ -4259,8 +4348,6 @@ fn render_modal(f: &mut Frame, app: &App) {
             );
         }
         Modal::Help => {
-            let area = centered(64, 34, f.area());
-            f.render_widget(Clear, area);
             let k = |key: &str, desc: &str| {
                 Line::from(vec![
                     Span::styled(
@@ -4282,6 +4369,7 @@ fn render_modal(f: &mut Frame, app: &App) {
                 k("z", "fold / unfold a parent's children or a fanout group"),
                 k("=", "compare a fanout group; keep the best one"),
                 k("C", "Diff tab: comment on the line (⇧↑↓), sent when ready"),
+                k("S", "Diff tab: send the queued comments now, ready or not"),
                 k("m", "mergeability matrix (conflict preview)"),
                 k("↵ / o", "attach into the agent (type here)"),
                 k("i", "send one line to the agent (when ● ready)"),
@@ -4316,6 +4404,9 @@ fn render_modal(f: &mut Frame, app: &App) {
                     Style::default().fg(Color::DarkGray),
                 ),
             ];
+            // fit the content (+2 for the border); `centered` clamps to the terminal
+            let area = centered(64, body.len() as u16 + 2, f.area());
+            f.render_widget(Clear, area);
             f.render_widget(
                 Paragraph::new(body).block(
                     Block::default()
@@ -4487,6 +4578,43 @@ fn centered(w: u16, h: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn comments_survive_a_new_dash_and_clear_with_state() {
+        let dir = std::env::temp_dir().join(format!("wta-dash-comments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let r = row("feat", Status::Running, true, 0, 0);
+        let session = r.session.clone();
+
+        let mut app = App::new();
+        app.all_rows = vec![r.clone()];
+        assert!(queue_comment(&mut app, &session, "feat", "a.rs:1: fix".into()));
+        // a fresh dash (the old one quit) restores the queue → ✎1
+        let mut app2 = App::new();
+        app2.all_rows = vec![r];
+        load_comments(&mut app2);
+        assert_eq!(app2.comments.get(&session), Some(&vec!["a.rs:1: fix".to_string()]));
+
+        let file = dir.join("state").join("t").join("comments").join("feat.json");
+        assert!(file.exists());
+        status::remove_state("t", "feat");
+        assert!(!file.exists());
+        // a read alone makes no `comments/` dir
+        let _ = status::read_comments("t2", "x");
+        assert!(!dir.join("state").join("t2").join("comments").exists());
+
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comments_message_joins_notes() {
+        let one = vec!["a.rs:1: fix".to_string()];
+        assert_eq!(comments_message(&one), "Review comment on your diff — a.rs:1: fix");
+        let two = vec!["a.rs:1: fix".to_string(), "b.rs:2: why".to_string()];
+        assert_eq!(comments_message(&two), "Review comments on your diff — (1) a.rs:1: fix  (2) b.rs:2: why");
+    }
 
     fn render_to_string(app: &mut App, w: u16, h: u16) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
