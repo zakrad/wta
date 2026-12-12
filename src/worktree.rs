@@ -3775,6 +3775,7 @@ mod tests {
         let root = std::fs::canonicalize(&repo).unwrap();
 
         // A Claude transcript for the repo root, at the encoded-path project dir.
+        let old_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &home);
         let enc: String = root
             .to_string_lossy()
@@ -3795,7 +3796,10 @@ mod tests {
         adopt_core("mine", &root).unwrap();
         assert!(adopt_candidates(&root).is_empty(), "adopted dir should be skipped");
 
-        std::env::remove_var("HOME");
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4117,6 +4121,47 @@ mod tests {
         std::env::set_var("WTA_TMUX_SOCKET", format!("wta-test-{}", std::process::id()));
         let e = resume("nope-wta-test-xyz", false).unwrap_err().to_string();
         assert!(e.contains("no such agent"), "{e}");
+        match old_sock {
+            Some(v) => std::env::set_var("WTA_TMUX_SOCKET", v),
+            None => std::env::remove_var("WTA_TMUX_SOCKET"),
+        }
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_target_resolves_from_outside_any_repo() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Restore the process cwd even if an assert fails.
+        struct Cwd(PathBuf);
+        impl Drop for Cwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("wta-resout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.join("wta")));
+        let old_sock = std::env::var_os("WTA_TMUX_SOCKET");
+        std::env::set_var("WTA_TMUX_SOCKET", format!("wta-test-{}", std::process::id()));
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).output().unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let wt = worktrees_dir(&root).join("t-out");
+        std::fs::create_dir_all(&wt).unwrap();
+        let repo = repo_id_of(&root);
+        status::record(&repo, "t-out", "exited", &wt.to_string_lossy()).unwrap();
+        let guard = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&outside).unwrap();
+        assert!(repo_root().is_err(), "test cwd must be outside any git repo");
+        // the old bare-name path bailed here with "not inside a git repo"
+        let l = locate("t-out").expect("agent found from a non-repo dir");
+        assert_eq!((l.repo.as_str(), l.task.as_str()), (repo.as_str(), "t-out"));
+        assert_eq!(resume_dir(&l, status::read_state(&l.repo, &l.task).as_ref()), wt);
+        drop(guard);
         match old_sock {
             Some(v) => std::env::set_var("WTA_TMUX_SOCKET", v),
             None => std::env::remove_var("WTA_TMUX_SOCKET"),
