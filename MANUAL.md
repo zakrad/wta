@@ -885,8 +885,11 @@ WTA_AGENT_CMD=aider wta new thing
 WTA_AGENT_CMD=bash  wta new scratch                    # kick the tyres, no tokens
 ```
 
-`--continue`-style resume is Claude's default; set `WTA_AGENT_RESUME_ARGS` for
-another CLI (or empty to just relaunch it).
+Resume relaunches the command the agent was started with (engine, `--role`,
+`--model`, `--effort`, `--safe`), then adds the engine's resume flag: claude
+`--continue`, codex `resume --last`. Other engines start a fresh conversation (wta
+says so). Set `WTA_AGENT_RESUME_ARGS` to give the flag yourself (or empty to just
+relaunch it).
 
 ### Status detection for any agent (screen manifests)
 
@@ -1033,7 +1036,7 @@ integrate:  api web ; wta wait api web --all --until idle && wta new $@ -- "wire
 | Var | Default | What |
 |---|---|---|
 | `WTA_AGENT_CMD` | `claude` | agent CLI started in each session (multi-word OK) |
-| `WTA_AGENT_RESUME_ARGS` | `--continue` | args appended when resuming (empty = none) |
+| `WTA_AGENT_RESUME_ARGS` | per engine (claude `--continue`, codex `resume --last`) | args appended when resuming (empty = none) |
 | `WTA_REVIEW_AGENT_CMD` | `$WTA_AGENT_CMD` | agent CLI for `wta review` |
 | `WTA_WORKTREE_DIR` | `.agents` | where worktrees live under the repo root |
 | `WTA_BRANCH_PREFIX` | `` (none) | prefix for a new agent's branch — empty = the bare task name; set `agent/` to restore the old naming |

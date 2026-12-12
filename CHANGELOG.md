@@ -4,6 +4,13 @@ All notable changes to **wta** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- **Resume keeps the agent's command** — `wta resume`, `Enter`, account moves and
+  `supervise --failover` now relaunch the engine/role/model/effort and `--safe` the
+  agent was started with. Codex resumes with `resume --last`; engines with no known
+  resume flag start fresh with a note.
+
 ## [0.4.4] — 2026-11-16
 
 ### Added

@@ -745,7 +745,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                 KeyCode::Char('y') => {
                     let (task, repo, path) = (task.clone(), repo.clone(), path.clone());
                     app.modal = Modal::None;
-                    if let Err(e) = worktree::resume_session(&repo, &task, &path, false) {
+                    let note = worktree::resume_note(&repo, &task, false);
+                    let res = worktree::resume_session(&repo, &task, &path, false);
+                    if let (Ok(_), Some(n)) = (&res, note) {
+                        app.set_info(n); // engine with no resume flag → it started fresh
+                    }
+                    if let Err(e) = res {
                         match e.downcast_ref::<worktree::ResumeDied>() {
                             // died on launch → explain + offer fresh / recreate
                             Some(d) => {

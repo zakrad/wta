@@ -93,14 +93,69 @@ fn agent_cmd() -> String {
     env_or("WTA_AGENT_CMD", "claude")
 }
 /// Args appended to the agent command when *resuming* a stopped agent, so it
-/// continues the previous conversation instead of starting fresh. Default is
-/// Claude Code's `--continue` (continues the latest session in that directory).
-/// Set empty to just relaunch the agent with no resume flag.
-fn resume_args() -> Vec<String> {
-    env_or("WTA_AGENT_RESUME_ARGS", "--continue")
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect()
+/// continues the previous conversation in its dir instead of starting fresh. Per
+/// engine: claude → `--continue`, codex → `resume --last`. `override_args`
+/// (`WTA_AGENT_RESUME_ARGS`, may be empty) wins. `None` = no known resume flag for
+/// this engine: relaunch it fresh.
+fn resume_args_for(prog: &str, override_args: Option<&str>) -> Option<Vec<String>> {
+    if let Some(a) = override_args {
+        return Some(a.split_whitespace().map(String::from).collect());
+    }
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    if crate::roles::is_claude(prog) {
+        Some(vec!["--continue".into()])
+    } else if base == "codex" {
+        Some(vec!["resume".into(), "--last".into()])
+    } else {
+        None
+    }
+}
+
+/// Permission bypass from the env: ON unless `WTA_SKIP_PERMISSIONS=0` (`--safe`).
+fn env_skip_permissions() -> bool {
+    std::env::var("WTA_SKIP_PERMISSIONS").map(|v| v != "0").unwrap_or(true)
+}
+
+/// How an agent is launched: its tokenized command (engine + role model/effort)
+/// and whether permission prompts are skipped.
+#[derive(Clone, Debug, PartialEq)]
+struct Launch {
+    cmd: Vec<String>,
+    skip_perms: bool,
+}
+
+impl Launch {
+    /// From the current env (`WTA_AGENT_CMD`, `WTA_SKIP_PERMISSIONS`) — used at spawn.
+    fn from_env() -> Launch {
+        Launch { cmd: agent_cmd().split_whitespace().map(String::from).collect(), skip_perms: env_skip_permissions() }
+    }
+    /// What the agent was spawned with (saved in its state), so a resume keeps its
+    /// engine/model/`--safe`. Old state files without it fall back to the env.
+    fn for_agent(st: Option<&status::AgentState>) -> Launch {
+        let env = Launch::from_env();
+        Launch {
+            cmd: st.and_then(|s| s.agent_cmd.clone()).filter(|c| !c.is_empty()).unwrap_or(env.cmd),
+            skip_perms: st.and_then(|s| s.skip_permissions).unwrap_or(env.skip_perms),
+        }
+    }
+    fn prog(&self) -> &str {
+        self.cmd.first().map(String::as_str).unwrap_or("")
+    }
+    fn is_claude(&self) -> bool {
+        crate::roles::is_claude(self.prog())
+    }
+    /// The agent's argv: command, then the permission bypass (claude only), then `tail`.
+    fn argv(&self, tail: &[String]) -> Vec<String> {
+        let mut v = self.cmd.clone();
+        // Permission bypass is ON BY DEFAULT for the claude CLI (Claude's flag is
+        // `--dangerously-skip-permissions`) — agents run in isolated worktrees. Opt out
+        // per-agent with `wta new --safe`, or globally with WTA_SKIP_PERMISSIONS=0.
+        if self.is_claude() && self.skip_perms {
+            v.push("--dangerously-skip-permissions".to_string());
+        }
+        v.extend_from_slice(tail);
+        v
+    }
 }
 fn context_files() -> Vec<String> {
     let mut v: Vec<String> = env_or("WTA_CONTEXT_FILES", "CLAUDE.local.md .env .env.local .mcp.json")
@@ -371,7 +426,7 @@ fn port_base(idx: u32) -> u32 {
 /// Build the tmux pane command: `env WTA_TASK=… WTA_REPO=… WTA_INDEX=… WTA_PORT_BASE=… <agent_cmd> <tail…>`.
 /// The `env` wrapper lets the agent's Claude Code hooks (`wta status`) record
 /// state under the right repo + task, and gives the agent its isolation slot.
-fn agent_argv(repo: &str, task: &str, idx: u32, tail: &[String]) -> (String, Vec<String>) {
+fn agent_argv(repo: &str, task: &str, idx: u32, launch: &Launch, tail: &[String]) -> (String, Vec<String>) {
     let mut extra = vec![
         format!("WTA_TASK={task}"),
         format!("WTA_REPO={repo}"),
@@ -386,17 +441,8 @@ fn agent_argv(repo: &str, task: &str, idx: u32, tail: &[String]) -> (String, Vec
         extra.push(format!("CLAUDE_CONFIG_DIR={}", dir.display()));
     }
     // tmux execs program+args directly (no shell), so a multi-word agent command
-    // (`claude --model haiku`, `npx foo`) must be tokenized, not one argv element.
-    let cmd = agent_cmd();
-    let is_claude = cmd.split_whitespace().next().map(crate::roles::is_claude).unwrap_or(false);
-    extra.extend(cmd.split_whitespace().map(String::from));
-    // Permission bypass is ON BY DEFAULT for the claude CLI (Claude's flag is
-    // `--dangerously-skip-permissions`) — agents run in isolated worktrees. Opt out
-    // per-agent with `wta new --safe`, or globally with WTA_SKIP_PERMISSIONS=0.
-    if is_claude && std::env::var("WTA_SKIP_PERMISSIONS").map(|v| v != "0").unwrap_or(true) {
-        extra.push("--dangerously-skip-permissions".to_string());
-    }
-    extra.extend_from_slice(tail);
+    // (`claude --model haiku`, `npx foo`) is kept tokenized, not one argv element.
+    extra.extend(launch.argv(tail));
     ("env".to_string(), extra)
 }
 
@@ -421,11 +467,10 @@ pub fn instructions_hint() -> Option<String> {
 /// the CLI (`wta new`/`fanout`/`review`), where the dash isn't watching to dismiss
 /// the dialog, don't get stuck on the trust prompt. Claude-only, gated by
 /// `WTA_AUTO_TRUST`, best-effort, preserves every existing key.
-fn preseed_claude_trust(wt: &Path) {
+fn preseed_claude_trust(wt: &Path, is_claude: bool) {
     if std::env::var("WTA_AUTO_TRUST").map(|v| v == "0").unwrap_or(false) {
         return;
     }
-    let is_claude = agent_cmd().split_whitespace().next().map(crate::roles::is_claude).unwrap_or(false);
     if !is_claude {
         return; // only meaningful for the claude CLI
     }
@@ -595,19 +640,26 @@ fn new_impl(task: &str, agent_args: &[String], base: Option<&str>, seed: Option<
     let _ = status::record_base(&repo, task, &resolved_base);
     // persist the agent CLI basename so the dashboard can screen-manifest-detect the
     // status of non-Claude agents (which don't report state via hooks)
-    if let Some(eng) = agent_cmd().split_whitespace().next() {
-        let _ = status::record_engine(&repo, task, eng);
+    let launch = Launch::from_env();
+    if !launch.prog().is_empty() {
+        let _ = status::record_engine(&repo, task, launch.prog());
     }
+    // persist the resolved command + `--safe`, so a resume relaunches the same
+    // engine/model/effort/permissions, not the global default
+    let _ = status::update(&repo, task, |s| {
+        s.agent_cmd = Some(launch.cmd.clone());
+        s.skip_permissions = Some(launch.skip_perms);
+    });
     // `wta new --account <name>`: the pane gets that account's CLAUDE_CONFIG_DIR
     if let Ok(acct) = std::env::var("WTA_ACCOUNT") {
         if !acct.is_empty() && acct != "default" {
             let _ = status::update(&repo, task, |s| s.account = Some(acct.clone()));
         }
     }
-    preseed_claude_trust(&wt); // avoid the folder-trust dialog on this fresh worktree
+    preseed_claude_trust(&wt, launch.is_claude()); // avoid the folder-trust dialog on this fresh worktree
     let wt_str = wt.to_string_lossy().into_owned();
     let session = tmux::session_name(&repo, task);
-    let (prog, extra) = agent_argv(&repo, task, idx, agent_args);
+    let (prog, extra) = agent_argv(&repo, task, idx, &launch, agent_args);
     tmux::new_session(&session, &wt, &prog, &extra)?;
     tmux::set_label(&session, &repo_name(&root), task);
     let _ = status::record(&repo, task, "running", &wt_str);
@@ -1709,9 +1761,42 @@ fn repo_of_worktree(wt: &Path) -> Option<String> {
 /// `fresh` drops the continue flag: a brand-new conversation in the existing worktree
 /// (branch + uncommitted work kept) — the dashboard's "start fresh" choice and
 /// `wta resume --fresh`.
+///
+/// The agent is relaunched with the command it was spawned with (saved in its state),
+/// so a `--role` codex / `--model opus` / `--safe` agent comes back the same.
 pub fn resume_session(repo: &str, task: &str, wt: &Path, fresh: bool) -> Result<()> {
-    let tail = if fresh { Vec::new() } else { resume_args() };
-    resume_session_with(repo, task, wt, &tail)
+    let st = status::read_state(repo, task);
+    let launch = Launch::for_agent(st.as_ref());
+    let tail = if fresh { Vec::new() } else { resume_tail(&launch).unwrap_or_default() };
+    resume_session_with(repo, task, wt, st, &launch, &tail)
+}
+
+fn resume_tail(launch: &Launch) -> Option<Vec<String>> {
+    resume_args_for(launch.prog(), std::env::var("WTA_AGENT_RESUME_ARGS").ok().as_deref())
+}
+
+/// A note when resuming `task` can't continue its conversation (an engine with no
+/// known resume flag), so the caller can say it started fresh. `None` otherwise.
+pub fn resume_note(repo: &str, task: &str, fresh: bool) -> Option<String> {
+    if fresh {
+        return None;
+    }
+    let launch = Launch::for_agent(status::read_state(repo, task).as_ref());
+    if resume_tail(&launch).is_some() {
+        return None;
+    }
+    Some(format!(
+        "'{task}': no known resume flag for '{}' — started a fresh conversation (set WTA_AGENT_RESUME_ARGS to override)",
+        launch.prog()
+    ))
+}
+
+/// CLI resume: print the fresh-start note (if any), then resume.
+fn resume_cli(repo: &str, task: &str, wt: &Path, fresh: bool) -> Result<()> {
+    if let Some(n) = resume_note(repo, task, fresh) {
+        eprintln!("{n}");
+    }
+    resume_session(repo, task, wt, fresh)
 }
 
 /// A resumed session that died right after launch. Carries the pane's last output so
@@ -1746,15 +1831,18 @@ impl std::error::Error for ResumeDied {}
 /// running. `claude --continue` fails within ~1s; this only delays the SUCCESS path.
 const RESUME_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
 
-fn resume_session_with(repo: &str, task: &str, wt: &Path, tail: &[String]) -> Result<()> {
-    let st = status::read_state(repo, task);
+fn resume_session_with(
+    repo: &str,
+    task: &str,
+    wt: &Path,
+    st: Option<status::AgentState>,
+    launch: &Launch,
+    tail: &[String],
+) -> Result<()> {
     let idx = st.as_ref().map(|s| s.index).unwrap_or_else(|| assign_slot(repo));
     let wants_continue = tail.iter().any(|a| a == "--continue" || a == "-c");
-    let is_claude = agent_cmd()
-        .split_whitespace()
-        .next()
-        .map(crate::roles::is_claude)
-        .unwrap_or(false);
+    // the transcript checks below are Claude-only (other engines keep history elsewhere)
+    let is_claude = launch.is_claude();
     // Where does the conversation actually live? `claude --continue` keys on the cwd it
     // runs in. Prefer a dir that HAS a transcript: the passed worktree, else the agent's
     // recorded cwd. An adopted / main-checkout agent runs outside `.agents/`, and a
@@ -1788,9 +1876,9 @@ fn resume_session_with(repo: &str, task: &str, wt: &Path, tail: &[String]) -> Re
         .into());
     }
     let wt = wt.as_path();
-    preseed_claude_trust(wt);
+    preseed_claude_trust(wt, is_claude);
     let session = tmux::session_name(repo, task);
-    let (prog, extra) = agent_argv(repo, task, idx, tail);
+    let (prog, extra) = agent_argv(repo, task, idx, launch, tail);
     tmux::new_session(&session, wt, &prog, &extra)?;
     if let Some(root) = main_root_of(wt) {
         tmux::set_label(&session, &repo_name(&root), task);
@@ -1816,7 +1904,7 @@ pub fn resume_at(task: &str, wt: &Path, fresh: bool) -> Result<()> {
     let repo = repo_of_worktree(wt)
         .or_else(|| repo_id().ok())
         .context("cannot resolve the repo for this worktree")?;
-    resume_session(&repo, task, wt, fresh)
+    resume_cli(&repo, task, wt, fresh)
 }
 
 /// Resume by task name (looks up the worktree under the current repo). For an ADOPTED
@@ -1827,7 +1915,7 @@ pub fn resume(task: &str, fresh: bool) -> Result<()> {
     let repo = repo_id_of(&root);
     if let Some(st) = status::read_state(&repo, task) {
         if st.adopted && !st.cwd.is_empty() {
-            return resume_session(&repo, task, Path::new(&st.cwd), fresh);
+            return resume_cli(&repo, task, Path::new(&st.cwd), fresh);
         }
     } else {
         // The current dir's repo has no such agent — it may live in another repo (you ran
@@ -1845,7 +1933,7 @@ pub fn resume(task: &str, fresh: bool) -> Result<()> {
             } else {
                 worktrees_dir(&root).join(task)
             };
-            return resume_session(&st.repo, task, &wt, fresh);
+            return resume_cli(&st.repo, task, &wt, fresh);
         } else if matches.len() > 1 {
             let repos: Vec<String> = matches.iter().map(|s| s.repo.clone()).collect();
             bail!("'{task}' exists in several repos ({}) — resume it from that repo's directory or via `wta dash`", repos.join(", "));
@@ -3455,9 +3543,10 @@ mod tests {
 
     #[test]
     fn agent_argv_tokenizes_multiword_command() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("WTA_AGENT_CMD", "claude --model haiku");
         std::env::remove_var("WTA_SKIP_PERMISSIONS"); // default
-        let (prog, extra) = agent_argv("repo", "task", 0, &[]);
+        let (prog, extra) = agent_argv("repo", "task", 0, &Launch::from_env(), &[]);
         assert_eq!(prog, "env");
         // the command must be split into separate argv elements, not one string
         assert!(extra.contains(&"claude".to_string()));
@@ -3468,9 +3557,81 @@ mod tests {
         assert!(extra.contains(&"--dangerously-skip-permissions".to_string()));
         // ...and OFF with WTA_SKIP_PERMISSIONS=0 (`--safe`)
         std::env::set_var("WTA_SKIP_PERMISSIONS", "0");
-        let (_, safe) = agent_argv("repo", "task", 0, &[]);
+        let (_, safe) = agent_argv("repo", "task", 0, &Launch::from_env(), &[]);
         std::env::remove_var("WTA_SKIP_PERMISSIONS");
         std::env::remove_var("WTA_AGENT_CMD");
         assert!(!safe.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    /// Serializes the tests that set WTA_AGENT_CMD / WTA_SKIP_PERMISSIONS.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn toks(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn resume_args_depend_on_engine() {
+        assert_eq!(resume_args_for("claude", None), Some(toks("--continue")));
+        assert_eq!(resume_args_for("/usr/local/bin/claude", None), Some(toks("--continue")));
+        assert_eq!(resume_args_for("codex", None), Some(toks("resume --last")));
+        assert_eq!(resume_args_for("/opt/bin/codex", None), Some(toks("resume --last")));
+        // unknown engine: no resume flag → start fresh
+        assert_eq!(resume_args_for("gemini", None), None);
+        assert_eq!(resume_args_for("", None), None);
+        // WTA_AGENT_RESUME_ARGS wins for every engine (empty = relaunch bare)
+        assert_eq!(resume_args_for("gemini", Some("--resume latest")), Some(toks("--resume latest")));
+        assert_eq!(resume_args_for("claude", Some("")), Some(vec![]));
+    }
+
+    #[test]
+    fn launch_argv_orders_cmd_bypass_tail() {
+        let l = Launch { cmd: toks("claude --model opus --effort high"), skip_perms: true };
+        assert_eq!(
+            l.argv(&toks("--continue")),
+            toks("claude --model opus --effort high --dangerously-skip-permissions --continue")
+        );
+        // --safe: no bypass
+        let l = Launch { cmd: toks("claude --model opus"), skip_perms: false };
+        assert_eq!(l.argv(&toks("--continue")), toks("claude --model opus --continue"));
+        // codex never gets the claude-only bypass flag; resume is a subcommand
+        let l = Launch { cmd: toks("codex -m o3"), skip_perms: true };
+        assert_eq!(l.argv(&resume_args_for(l.prog(), None).unwrap()), toks("codex -m o3 resume --last"));
+    }
+
+    #[test]
+    fn launch_uses_saved_command_and_safe_flag() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("WTA_AGENT_CMD"); // global default: plain claude
+        std::env::remove_var("WTA_SKIP_PERMISSIONS"); // global default: bypass on
+        let st = status::AgentState {
+            agent_cmd: Some(toks("codex -m o3")),
+            skip_permissions: Some(false),
+            ..Default::default()
+        };
+        let l = Launch::for_agent(Some(&st));
+        assert_eq!(l, Launch { cmd: toks("codex -m o3"), skip_perms: false });
+        let st = status::AgentState {
+            agent_cmd: Some(toks("claude --model opus")),
+            skip_permissions: Some(false),
+            ..Default::default()
+        };
+        // a --safe opus agent resumes as --safe opus, not the global default
+        assert_eq!(Launch::for_agent(Some(&st)).argv(&toks("--continue")), toks("claude --model opus --continue"));
+    }
+
+    #[test]
+    fn old_state_without_launch_fields_uses_env() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // an old state file (no agent_cmd / skip_permissions) still loads...
+        let st: status::AgentState =
+            serde_json::from_str(r#"{"task":"t","status":"exited","cwd":"/x","updated_unix":1,"engine":"claude"}"#).unwrap();
+        assert!(st.agent_cmd.is_none() && st.skip_permissions.is_none());
+        // ...and resumes the way it did before: the global command + env bypass
+        std::env::remove_var("WTA_AGENT_CMD");
+        std::env::remove_var("WTA_SKIP_PERMISSIONS");
+        let l = Launch::for_agent(Some(&st));
+        assert_eq!(l, Launch { cmd: toks("claude"), skip_perms: true });
+        assert_eq!(Launch::for_agent(None), l);
     }
 }

@@ -174,8 +174,15 @@ pub fn switch(repo: &str, task: &str, wt: &Path, name: &str) -> Result<String> {
     status::update(repo, task, |s| s.account = (name != "default").then(|| name.to_string()))?;
     if live {
         tmux::kill(&session)?;
+        let note = worktree::resume_note(repo, task, copied == 0);
         worktree::resume_session(repo, task, &run_dir, copied == 0)?;
-        let how = if copied > 0 { "conversation continued" } else { "fresh conversation (nothing to carry)" };
+        let how = if note.is_some() {
+            "fresh conversation (this engine has no resume flag)"
+        } else if copied > 0 {
+            "conversation continued"
+        } else {
+            "fresh conversation (nothing to carry)"
+        };
         Ok(format!("'{task}' → account '{name}' — restarted, {how}"))
     } else {
         Ok(format!("'{task}' → account '{name}' (applies when it is resumed)"))
