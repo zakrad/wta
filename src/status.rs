@@ -69,6 +69,45 @@ pub fn remove_state(repo: &str, task: &str) {
     if let Ok(p) = state_path(repo, task) {
         let _ = std::fs::remove_file(p);
     }
+    if let Ok(p) = comments_path(repo, task) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+// ---- queued diff comments (dash `C`), a sidecar so hooks that rewrite the state file
+// never clobber them; under `comments/` so `read_states` doesn't try to parse them ----
+
+/// `~/.wta/state/<repo>/comments/<task>.json` — the agent's queued review notes.
+fn comments_path(repo: &str, task: &str) -> Result<PathBuf> {
+    let d = repo_dir(repo)?.join("comments");
+    std::fs::create_dir_all(&d).ok();
+    Ok(d.join(format!("{}.json", crate::tmux::sanitize_task(task))))
+}
+
+fn read_comments_at(path: &std::path::Path) -> Vec<String> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Write the queue; an empty queue removes the file.
+fn write_comments_at(path: &std::path::Path, notes: &[String]) -> Result<()> {
+    if notes.is_empty() {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => return Ok(()),
+        }
+    }
+    atomic_write(path, &serde_json::to_vec_pretty(notes)?)?;
+    Ok(())
+}
+
+/// The agent's queued diff comments (empty if none).
+pub fn read_comments(repo: &str, task: &str) -> Vec<String> {
+    comments_path(repo, task).map(|p| read_comments_at(&p)).unwrap_or_default()
+}
+
+/// Replace the agent's queued diff comments (empty clears them).
+pub fn write_comments(repo: &str, task: &str, notes: &[String]) -> Result<()> {
+    write_comments_at(&comments_path(repo, task)?, notes)
 }
 
 fn now_unix() -> u64 {
@@ -476,4 +515,35 @@ pub fn install_hooks(global: bool) -> Result<()> {
     atomic_write(&target, &serde_json::to_vec_pretty(&root)?)?;
     println!("wrote wta hooks into {}", target.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_save_load_clear() {
+        let dir = std::env::temp_dir().join(format!("wta-comments-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("task.json");
+        // no file yet → empty queue
+        assert!(read_comments_at(&p).is_empty());
+        let notes = vec!["src/a.rs:3: rename".to_string(), "src/b.rs:9 (`x`): why?".to_string()];
+        write_comments_at(&p, &notes).unwrap();
+        assert_eq!(read_comments_at(&p), notes);
+        // overwrite with a longer queue
+        let mut more = notes.clone();
+        more.push("src/c.rs:1: typo".into());
+        write_comments_at(&p, &more).unwrap();
+        assert_eq!(read_comments_at(&p), more);
+        // empty clears the file; clearing again is fine
+        write_comments_at(&p, &[]).unwrap();
+        assert!(!p.exists());
+        write_comments_at(&p, &[]).unwrap();
+        assert!(read_comments_at(&p).is_empty());
+        // a corrupt file reads as empty instead of failing
+        std::fs::write(&p, b"{not json").unwrap();
+        assert!(read_comments_at(&p).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

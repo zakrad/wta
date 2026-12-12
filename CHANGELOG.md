@@ -4,6 +4,12 @@ All notable changes to **wta** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- **Queued diff comments survive a dash restart** — the `C` queue is saved per agent
+  under `~/.wta/state/<repo>/comments/`. `S` in the Diff tab sends it now, even if
+  the agent is not ready.
+
 ## [0.4.4] — 2026-11-16
 
 ### Added

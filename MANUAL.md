@@ -146,6 +146,7 @@ Right: **Preview** (live, full-color capture of the agent's pane) and **Diff**
 | `B` | board view (columns by state) |
 | `=` | compare a fanout group, keep one |
 | `C` | Diff tab: comment on the cursor line (`Shift+↑↓` moves it) |
+| `S` | Diff tab: send the queued comments now, even if the agent is not ready |
 | `A` | move the agent to the next Claude account |
 | `,` | settings |
 | `r` | refresh · `?` help · `q` quit |
@@ -273,7 +274,8 @@ move between columns, `j`/`k` inside one; `Enter` and the other keys work as usu
   writes a note on that line. wta sends it to the agent as
   `` Review comment on your diff — src/auth.rs:42 (`code`): <note> ``. Add as many as you
   like: they wait (`✎N`) and go together in one message when the agent is `●` ready,
-  so you never type into a busy agent.
+  so you never type into a busy agent. `S` sends them now, ready or not. The queue is
+  saved under `~/.wta/state/<repo>/comments/`, so it survives quitting the dash.
 - **Compare a fanout** — `=` in the dash or `wta compare <group>`. See
   [Creating agents](#creating-agents).
 - **Mergeability matrix** — `m` in the dash or `wta matrix`. A pairwise grid of
