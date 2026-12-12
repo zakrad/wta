@@ -46,7 +46,17 @@ pub struct AgentState {
     pub skip_permissions: Option<bool>, // permission bypass at spawn (false = `--safe`) — reused on resume; None = read env
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests point `~/.wta` at a temp dir (per thread), so they never touch real state.
+    pub static TEST_WTA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn wta_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = TEST_WTA_DIR.with(|d| d.borrow().clone()) {
+        return Ok(d);
+    }
     let home = dirs::home_dir().context("cannot locate home directory")?;
     Ok(home.join(".wta"))
 }

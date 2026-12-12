@@ -19,6 +19,8 @@ All notable changes to **wta** are documented here. The format is based on
   `supervise --failover` now relaunch the engine/role/model/effort and `--safe` the
   agent was started with. Codex resumes with `resume --last`; engines with no known
   resume flag start fresh with a note.
+- `wta stop`/`rm` with an unknown name now fail with `no such agent: X` (plus a "did you mean" hint) instead of adding a phantom dashboard row.
+- `attach`, `stop`, `send`, `wait`, `push`, `land`, `rm`, `loop`, `review` and `handoff` find the agent from any directory; use `<repo>/<task>` when the name exists in several repos.
 
 ## [0.4.4] — 2026-11-16
 
