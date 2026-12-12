@@ -4,6 +4,12 @@ All notable changes to **wta** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- **Fixed:** `WTA_HINT_BAR=0` / `hint_bar off` no longer drops the in-session keys
+  (PgUp, Alt-[ ] o y s); it hides only the bar. `wta doctor` notes that these keys
+  exist only on the dedicated server.
+
 ## [0.4.4] — 2026-11-16
 
 ### Added

@@ -40,6 +40,24 @@ pub(crate) fn server_label() -> String {
     }
 }
 
+/// True when `WTA_HINT_BAR` turns the status bar off ("0"). Keys stay bound either way.
+fn hint_bar_off(val: Option<&str>) -> bool {
+    val == Some("0")
+}
+
+/// A note for `wta doctor` when wta runs on the user's own tmux server: wta never binds
+/// keys there, so the in-session keys exist only on the dedicated server.
+pub(crate) fn keys_note() -> Option<&'static str> {
+    keys_note_for(dedicated())
+}
+
+fn keys_note_for(dedicated: bool) -> Option<&'static str> {
+    (!dedicated).then_some(
+        "in-session keys (PgUp, Alt-[ ] o y s, Ctrl-q) are bound only on the \
+         dedicated wta server; drop `--server default` to get them",
+    )
+}
+
 /// `tmux -V` output (e.g. "tmux 3.4"), or None if the binary isn't found.
 pub fn version() -> Option<String> {
     let out = Command::new("tmux").arg("-V").output().ok()?;
@@ -123,17 +141,18 @@ fn ensure_hint_bar(name: &str) {
     if !dedicated() {
         return;
     }
+    // The keys work with or without the bar: the bar only shows them.
+    ensure_scroll_keys();
+    ensure_copy_key();
+    ensure_switch_keys();
+    ensure_stop_key();
     // Opt out once the keys are muscle memory: no bar at all while attached.
-    if std::env::var("WTA_HINT_BAR").map(|v| v == "0").unwrap_or(false) {
+    if hint_bar_off(std::env::var("WTA_HINT_BAR").ok().as_deref()) {
         let _ = tmux().args(["set-option", "-g", "status", "off"]).status();
         return;
     }
     // Drop any stale per-session `status` override so the session inherits the bar.
     let _ = tmux().args(["set-option", "-u", "-t", name, "status"]).status();
-    ensure_scroll_keys();
-    ensure_copy_key();
-    ensure_switch_keys();
-    ensure_stop_key();
     // macOS shows ⌥/^ (WezTerm/iTerm/Terminal all send left-Option as Alt/Meta);
     // elsewhere tmux's own M-/C- spelling.
     let (alt_y, ctrl_q) = if cfg!(target_os = "macos") { ("⌥y", "^q") } else { ("M-y", "C-q") };
@@ -687,6 +706,19 @@ pub fn attach_blocking(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hint_bar_off_only_on_zero() {
+        assert!(hint_bar_off(Some("0")));
+        assert!(!hint_bar_off(Some("1")));
+        assert!(!hint_bar_off(None));
+    }
+
+    #[test]
+    fn keys_note_only_off_the_dedicated_server() {
+        assert!(keys_note_for(true).is_none());
+        assert!(keys_note_for(false).unwrap().contains("dedicated"));
+    }
 
     #[test]
     fn dialog_guard_flags_prompts_but_not_normal_output() {

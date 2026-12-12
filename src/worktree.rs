@@ -2971,6 +2971,9 @@ pub fn doctor() -> Result<()> {
         std::env::var("WTA_AGENT_CMD").unwrap_or_else(|_| "claude (default)".into())
     );
     println!("  tmux server        = {}", tmux::server_label());
+    if let Some(note) = tmux::keys_note() {
+        println!("    note: {note}");
+    }
     println!("  WTA_WORKTREE_DIR   = {}", worktree_subdir());
     let skip = std::env::var("WTA_SKIP_PERMISSIONS").map(|v| v != "0").unwrap_or(true);
     let skip_note = if skip { "--dangerously-skip-permissions" } else { "with prompts" };
