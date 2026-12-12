@@ -207,8 +207,10 @@ move between columns, `j`/`k` inside one; `Enter` and the other keys work as usu
   real terminal. Type normally. **`Ctrl-q` detaches** back to wta (not tmux's
   `Ctrl-b d`). A thin status bar shows `repo › task` **plus the agent's live state glyph**
   (`⟳` working · `●` ready · `▲` needs you — the chip turns yellow) on the left, and key
-  chips on the right: `PgUp scroll · ⌥] next · ⌥y copy · ⌥s stop · ^q back`. Set `WTA_HINT_BAR=0` to hide the
-  bar entirely. On macOS `⌥` is the **left** Option key
+  chips on the right: `PgUp scroll · ⌥] next · ⌥y copy · ⌥s stop · ^q back`. Set `WTA_HINT_BAR=0` (or `hint_bar`
+  off) to hide the bar entirely; the keys stay bound. The keys exist only on wta's
+  dedicated tmux server: with `--server default` wta binds no keys on your tmux
+  (`wta doctor` notes this). On macOS `⌥` is the **left** Option key
   (WezTerm/iTerm send it as Alt; the right one composes accents).
 - **Stop from inside** — **`Alt-s` (macOS: left `⌥s`) while attached** asks
   `stop repo › task? (y/n)`. On `y` it does what `wta stop` does: the session ends, the
@@ -655,7 +657,7 @@ already export in your shell keeps winning; the file just supplies your defaults
 | `agent`     | default agent CLI for `wta new`                 | `WTA_AGENT_CMD`  |
 | `model`     | default `--model` for new agents                | (none)           |
 | `effort`    | default `--effort` (low/medium/high/xhigh/max)  | (none)           |
-| `hint_bar`  | green hint bar in sessions (on/off)             | `WTA_HINT_BAR`   |
+| `hint_bar`  | green hint bar in sessions (on/off; keys stay)  | `WTA_HINT_BAR`   |
 | `open_mode` | editor launch: auto / window / inline           | `WTA_OPEN_TMUX`  |
 
 In the page: `↑↓` move, **Enter** edits a text field or cycles an enum (`←→` too),
