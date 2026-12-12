@@ -179,20 +179,20 @@ fn main() -> anyhow::Result<()> {
             worktree::wait(&tasks, &until, any, &timeout, &poll, quiet)?
         }
         Command::Stop { task, session } => {
-            let task = match session.as_deref() {
+            // (name shown, name to resume by — a `repo/task` spec keeps its repo part)
+            let (task, spec) = match session.as_deref() {
                 // from inside the agent (⌥s): the session names the exact repo + task
                 Some(_) => {
                     let (repo, task) = copyview::resolve(None, session.as_deref())?;
                     worktree::stop_session(&repo, &task)?;
-                    task
+                    (task.clone(), task)
                 }
                 None => {
-                    let task = task.context("which agent? `wta stop <task>`")?;
-                    worktree::stop(&task)?;
-                    task
+                    let spec = task.context("which agent? `wta stop <task>`")?;
+                    (worktree::stop(&spec)?, spec)
                 }
             };
-            println!("stopped '{task}' — worktree kept; resume with `wta resume {task}`");
+            println!("stopped '{task}' — worktree kept; resume with `wta resume {spec}`");
         }
         Command::Copy { task, session } => copyview::run_cli(task.as_deref(), session.as_deref())?,
         Command::Switch { client, session, dir } => worktree::switch_session(&client, &session, &dir)?,

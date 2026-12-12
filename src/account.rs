@@ -184,8 +184,8 @@ pub fn switch(repo: &str, task: &str, wt: &Path, name: &str) -> Result<String> {
 
 /// `wta account use <task> <name>`.
 pub fn use_cmd(task: &str, name: &str) -> Result<()> {
-    let (repo, _, wt) = worktree::locate(task)?;
-    println!("{}", switch(&repo, task, &wt, name)?);
+    let l = worktree::locate(task)?;
+    println!("{}", switch(&l.repo, &l.task, &l.wt, name)?);
     Ok(())
 }
 

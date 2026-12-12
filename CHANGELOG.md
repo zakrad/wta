@@ -4,6 +4,11 @@ All notable changes to **wta** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- `wta stop`/`rm` with an unknown name now fail with `no such agent: X` (plus a "did you mean" hint) instead of adding a phantom dashboard row.
+- `attach`, `stop`, `send`, `wait`, `push`, `land`, `rm`, `loop`, `review` and `handoff` find the agent from any directory; use `<repo>/<task>` when the name exists in several repos.
+
 ## [0.4.4] — 2026-11-16
 
 ### Added
