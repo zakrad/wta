@@ -9,8 +9,10 @@ All notable changes to **wta** are documented here. The format is based on
 - **Safe remove** — `wta rm` (and dashboard `D`) without force now refuses an agent
   with uncommitted files or unmerged, unpushed commits BEFORE it kills the session or
   runs `teardown.sh`, so answering `n` to the force prompt leaves the agent running.
+  Commits count as unsaved only when no other local branch or remote holds them.
+  `compare --keep` still removes a loser with commits, and keeps its branch.
 - **`wta review --replace`** — `wta review` no longer discards an existing
-  `review-<builder>` that is running or has uncommitted work unless you pass `--replace`.
+  `review-<builder>` that is running or has uncommitted work or commits unless you pass `--replace`.
 
 ## [0.4.4] — 2026-11-16
 

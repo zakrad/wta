@@ -88,8 +88,8 @@ wta push refactor-2 --pr
 
 In the dashboard the three sit under one `⑂ refactor ×3` label. Press `=` on any of
 them for the same ranking (`v` runs every member's checks, `↵` keeps the selected one
-and removes the others). An agent with uncommitted work or unmerged commits is never removed — `wta rm
-<task> --force` it by hand if you mean to.
+and removes the others). An agent with uncommitted work is never removed, and an
+unmerged branch is kept — `wta rm <task> --force` it by hand if you mean to.
 
 **Handoff** — migrate one agent's work into a fresh one:
 
@@ -335,8 +335,10 @@ wta review fix-auth                         # spawns review-fix-auth on fix-auth
 wta review fix-auth --by "claude --model haiku"   # use a cheaper/different model
 ```
 
-If `review-fix-auth` already exists and is still running or has uncommitted work,
-`wta review` refuses; add `--replace` to discard it and start a fresh review.
+If `review-fix-auth` already exists and its session is still open (even idle after
+its verdict), or it has uncommitted work or its own commits, `wta review` refuses.
+To re-review after the builder's fixes, run `wta review fix-auth --replace`: it
+discards the old reviewer and starts a fresh review.
 
 The reviewer gets a prompt to inspect the diff vs base, run the tests, and end
 with `REVIEW: PASS` or `REVIEW: FAIL`. Watch it in `wta dash` like any agent.
@@ -718,8 +720,8 @@ wta rm fix-auth --force # also discard uncommitted work / an unmerged branch
 ```
 
 Without `--force`, `rm` checks first and changes nothing (the session keeps running)
-when the worktree has uncommitted/untracked files, or its branch has commits that are
-in neither the base branch nor any remote.
+when the worktree has uncommitted/untracked files, or its branch has commits that no
+other local branch or remote holds.
 
 - **Persistence** — sessions survive closing the terminal and laptop sleep. A
   reboot ends them, but the worktrees remain; `Enter` (or `resume`) re-spawns and

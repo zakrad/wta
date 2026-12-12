@@ -91,7 +91,7 @@ pub fn compare(group: &str, verify: bool, keep: Option<&str>, json: bool) -> Res
             bail!("'{keep}' is not in group '{group}'");
         }
         for m in members.iter().filter(|m| m.task != keep) {
-            match worktree::rm_in(&repo, &root, &m.task, false) {
+            match worktree::rm_keep_branch(&repo, &root, &m.task) {
                 Ok(_) => println!("removed {}", m.task),
                 Err(e) => println!("kept {} — {e}", m.task),
             }

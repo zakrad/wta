@@ -688,17 +688,15 @@ fn decisions_prompt(base: &str, transcripts: &[PathBuf]) -> String {
     )
 }
 
-/// Why an existing reviewer agent must not be silently replaced: its session is live or
-/// its worktree has uncommitted work. `None` = absent or safe to clear.
-fn reviewer_busy(root: &Path, repo: &str, reviewer: &str) -> Option<&'static str> {
+/// Why an existing reviewer agent must not be silently replaced: its session is live, or
+/// its worktree/branch holds work that would be lost. `None` = absent or safe to clear.
+fn reviewer_busy(root: &Path, repo: &str, reviewer: &str) -> Option<String> {
     if tmux::has_session(&tmux::session_name(repo, reviewer)) {
-        return Some("is still running");
+        return Some("is still running".to_string());
     }
     let wt = worktrees_dir(root).join(reviewer);
-    if wt.exists()
-        && run_git(&["status", "--porcelain"], Some(&wt)).map(|s| !s.trim().is_empty()).unwrap_or(true)
-    {
-        return Some("has uncommitted changes");
+    if wt.exists() {
+        return unsaved_work(root, &wt, &agent_branch(root, reviewer)).map(|w| format!("has {w}"));
     }
     None
 }
@@ -2367,6 +2365,16 @@ pub fn rm(task: &str, force: bool) -> Result<()> {
 /// values recomputed from the current directory — so the session kill and state removal
 /// hit the agent you actually selected, even when it runs under a non-canonical repo id.
 pub fn rm_in(repo: &str, root: &Path, task: &str, force: bool) -> Result<()> {
+    rm_impl(repo, root, task, force, false)
+}
+
+/// Non-forced `rm` for a compare loser: refuses only on uncommitted files; an unmerged
+/// branch is KEPT (not deleted) while the session and worktree go.
+pub fn rm_keep_branch(repo: &str, root: &Path, task: &str) -> Result<()> {
+    rm_impl(repo, root, task, false, true)
+}
+
+fn rm_impl(repo: &str, root: &Path, task: &str, force: bool, keep_branch: bool) -> Result<()> {
     let repo = repo.to_string();
     let root = root.to_path_buf();
     // Only touch a worktree/branch when the agent actually lives at the standard worktree
@@ -2387,18 +2395,45 @@ pub fn rm_in(repo: &str, root: &Path, task: &str, force: bool) -> Result<()> {
     }
 
     let branch = agent_branch(&root, task);
+    let kept = remove_worktree(&repo, &root, task, &wt, &branch, force, keep_branch)?;
+
+    // ALWAYS drop the state file so the agent leaves the dashboard even if it was
+    // only a stale entry with no worktree.
+    status::remove_state(&repo, task);
+    append_run_log(&root, task, "rm");
+    if kept {
+        println!("removed '{task}' (session and worktree; unmerged branch '{branch}' kept)");
+    } else {
+        println!("removed '{task}' (session, worktree and branch)");
+    }
+    Ok(())
+}
+
+/// The side effects of `rm` for a wta worktree: check for unsaved work (unless `force`),
+/// then kill the session, run teardown.sh, remove the worktree and delete the branch.
+/// Returns whether the branch was kept (unmerged, not forced).
+fn remove_worktree(
+    repo: &str,
+    root: &Path,
+    task: &str,
+    wt: &Path,
+    branch: &str,
+    force: bool,
+    keep_branch: bool,
+) -> Result<bool> {
     let wt_str = wt.to_string_lossy().into_owned();
 
     // Without --force, refuse BEFORE any side effect (session kill, teardown) when work
     // would be lost — so a "no" to the follow-up force prompt leaves the agent running.
+    // `keep_branch` checks only the files: the unmerged branch survives the remove.
     if !force && wt.exists() {
-        let base = status::base_of(&repo, task).unwrap_or_else(|| base_branch(&root));
-        if let Some(what) = unsaved_work(&root, &wt, &branch, &base) {
+        let lost = if keep_branch { dirty_files(wt) } else { unsaved_work(root, wt, branch) };
+        if let Some(what) = lost {
             bail!("'{task}' not removed: {what} — commit/push/land it, or force to discard (`wta rm {task} --force`)");
         }
     }
 
-    let _ = tmux::kill(&tmux::session_name(&repo, task));
+    let _ = tmux::kill(&tmux::session_name(repo, task));
 
     // Optional teardown hook (mirror of setup.sh) — run WHILE the worktree still
     // exists so agents can stop docker/dev-servers/ports before it's removed.
@@ -2406,9 +2441,9 @@ pub fn rm_in(repo: &str, root: &Path, task: &str, force: bool) -> Result<()> {
     if wt.exists() && teardown.exists() {
         let _ = Command::new("bash")
             .arg(&teardown)
-            .current_dir(&wt)
+            .current_dir(wt)
             .env("WTA_TASK", task)
-            .env("WTA_ROOT", &root)
+            .env("WTA_ROOT", root)
             .status();
     }
 
@@ -2422,49 +2457,48 @@ pub fn rm_in(repo: &str, root: &Path, task: &str, force: bool) -> Result<()> {
             args.push("--force");
         }
         args.push(&wt_str);
-        run_git(&args, Some(&root))
+        run_git(&args, Some(root))
             .with_context(|| format!("'{task}' has uncommitted changes — force to discard"))?;
     }
-    let _ = run_git(&["worktree", "prune"], Some(&root)); // clear dangling admin entries
+    let _ = run_git(&["worktree", "prune"], Some(root)); // clear dangling admin entries
 
     // best-effort branch delete (may not exist / may be unmerged)
     let flag = if force { "-D" } else { "-d" };
-    let _ = run_git(&["branch", flag, &branch], Some(&root));
-
-    // ALWAYS drop the state file so the agent leaves the dashboard even if it was
-    // only a stale entry with no worktree.
-    status::remove_state(&repo, task);
-    append_run_log(&root, task, "rm");
-    println!("removed '{task}' (session, worktree and branch)");
-    Ok(())
+    let _ = run_git(&["branch", flag, branch], Some(root));
+    let kept = !force
+        && run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], Some(root)).is_ok();
+    Ok(kept)
 }
 
-/// What a non-forced `rm` would lose, in words: uncommitted/untracked files in `wt`, and
-/// commits on `branch` that are in neither `base` nor any remote. `None` = nothing to lose.
-fn unsaved_work(root: &Path, wt: &Path, branch: &str, base: &str) -> Option<String> {
-    let mut lost = Vec::new();
+/// Uncommitted/untracked files in `wt`, in words. `None` = clean.
+fn dirty_files(wt: &Path) -> Option<String> {
     match run_git(&["status", "--porcelain"], Some(wt)) {
         Ok(s) => {
             let n = s.lines().filter(|l| !l.trim().is_empty()).count();
-            if n > 0 {
-                lost.push(format!("{n} uncommitted/untracked file(s)"));
-            }
+            (n > 0).then(|| format!("{n} uncommitted/untracked file(s)"))
         }
-        Err(_) => lost.push("a worktree whose git status could not be read".to_string()),
+        Err(_) => Some("a worktree whose git status could not be read".to_string()),
     }
-    let has_branch = run_git(
-        &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
-        Some(root),
-    )
-    .is_ok();
-    if has_branch && !branch.is_empty() && branch != base {
-        let count = |args: &[&str]| run_git(args, Some(root)).ok().and_then(|s| s.trim().parse::<u32>().ok());
-        let ahead = if base.is_empty() { None } else { count(&["rev-list", "--count", branch, "--not", base, "--remotes"]) }
-            .or_else(|| count(&["rev-list", "--count", branch, "--not", "--remotes"]))
-            .unwrap_or(0);
+}
+
+/// What a non-forced `rm` would lose, in words: uncommitted/untracked files in `wt`, and
+/// commits on `branch` that no other local branch or remote reaches (a merged branch,
+/// even one whose recorded base was since deleted, is safe). `None` = nothing to lose.
+fn unsaved_work(root: &Path, wt: &Path, branch: &str) -> Option<String> {
+    let mut lost: Vec<String> = dirty_files(wt).into_iter().collect();
+    let has_branch = !branch.is_empty()
+        && run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], Some(root)).is_ok();
+    if has_branch {
+        let exclude = format!("--exclude={branch}"); // matched against names under refs/heads
+        let ahead = run_git(
+            &["rev-list", "--count", branch, "--not", &exclude, "--branches", "--remotes"],
+            Some(root),
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
         if ahead > 0 {
-            let into = if base.is_empty() { String::new() } else { format!("{base} or ") };
-            lost.push(format!("{ahead} commit(s) on branch '{branch}' not in {into}any remote"));
+            lost.push(format!("{ahead} commit(s) on branch '{branch}' not on any other branch or remote"));
         }
     }
     (!lost.is_empty()).then(|| lost.join(" and "))
@@ -3277,54 +3311,120 @@ pub fn wait(
 mod tests {
     use super::*;
 
-    /// A scratch repo on `main` with one commit, plus a linked worktree on branch `feat`.
-    fn scratch_repo(tag: &str) -> (PathBuf, PathBuf) {
+    /// Removes a scratch dir on drop, so a failed assert does not leave it in temp.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A scratch repo on `main` with one commit, plus a linked worktree on branch `feat`
+    /// at the standard worktree path.
+    fn scratch_repo(tag: &str) -> (Scratch, PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("wta-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let wt = dir.join(".agents").join("feat");
+        let guard = Scratch(dir.clone());
+        let wt = worktrees_dir(&dir).join("feat");
         let g = |args: &[&str]| run_git(args, Some(&dir)).unwrap();
         g(&["init", "-q", "-b", "main"]);
         g(&["-c", "commit.gpgsign=false", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base"]);
         g(&["worktree", "add", "-q", "-b", "feat", &wt.to_string_lossy()]);
-        (dir, wt)
+        (guard, dir, wt)
+    }
+
+    fn commit_all(wt: &Path, msg: &str) {
+        let w = |args: &[&str]| run_git(args, Some(wt)).unwrap();
+        w(&["add", "-A"]);
+        w(&["-c", "commit.gpgsign=false", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", msg]);
     }
 
     #[test]
     fn unsaved_work_flags_dirty_files_and_unmerged_commits() {
-        let (dir, wt) = scratch_repo("unsaved");
-        let w = |args: &[&str]| run_git(args, Some(&wt)).unwrap();
+        let (_g, dir, wt) = scratch_repo("unsaved");
         // fresh branch at main, clean → nothing to lose
-        assert_eq!(unsaved_work(&dir, &wt, "feat", "main"), None);
+        assert_eq!(unsaved_work(&dir, &wt, "feat"), None);
         // untracked file → flagged
         std::fs::write(wt.join("x.txt"), "x").unwrap();
-        let why = unsaved_work(&dir, &wt, "feat", "main").unwrap();
+        let why = unsaved_work(&dir, &wt, "feat").unwrap();
         assert!(why.contains("1 uncommitted"), "{why}");
-        // committed but not in main → flagged, names the branch
-        w(&["add", "x.txt"]);
-        w(&["-c", "commit.gpgsign=false", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "work"]);
-        let why = unsaved_work(&dir, &wt, "feat", "main").unwrap();
-        assert!(why.contains("1 commit(s) on branch 'feat' not in main"), "{why}");
+        // committed but on no other branch → flagged, names the branch
+        commit_all(&wt, "work");
+        let why = unsaved_work(&dir, &wt, "feat").unwrap();
+        assert!(why.contains("1 commit(s) on branch 'feat' not on any other branch"), "{why}");
         assert!(!why.contains("uncommitted"), "{why}");
         // merged into main → safe again
         run_git(&["merge", "-q", "--ff-only", "feat"], Some(&dir)).unwrap();
-        assert_eq!(unsaved_work(&dir, &wt, "feat", "main"), None);
-        // a missing base ref falls back to "any remote" (there is none → flagged)
-        assert!(unsaved_work(&dir, &wt, "feat", "nope").is_some());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(unsaved_work(&dir, &wt, "feat"), None);
     }
 
     #[test]
-    fn reviewer_busy_refuses_dirty_worktree_only() {
-        let (dir, wt) = scratch_repo("revbusy");
+    fn unsaved_work_safe_when_merged_and_base_deleted() {
+        // review-x is based on x; x is landed into main and deleted → review-x's
+        // commits that are in main are not "unsaved".
+        let (_g, dir, wt) = scratch_repo("basegone");
+        std::fs::write(wt.join("a.txt"), "a").unwrap();
+        commit_all(&wt, "a");
+        run_git(&["merge", "-q", "--ff-only", "feat"], Some(&dir)).unwrap();
+        run_git(&["branch", "-q", "x", "feat"], Some(&dir)).unwrap();
+        run_git(&["branch", "-q", "-D", "x"], Some(&dir)).unwrap();
+        assert_eq!(unsaved_work(&dir, &wt, "feat"), None);
+    }
+
+    #[test]
+    fn reviewer_busy_refuses_unsaved_work() {
+        let (_g, dir, wt) = scratch_repo("revbusy");
         let repo = "wta-test-no-such-repo";
         // absent reviewer → free to (re)create
         assert_eq!(reviewer_busy(&dir, repo, "review-x"), None);
         // existing but clean → old behavior (clear it)
         assert_eq!(reviewer_busy(&dir, repo, "feat"), None);
         std::fs::write(wt.join("notes.md"), "review notes").unwrap();
-        assert_eq!(reviewer_busy(&dir, repo, "feat"), Some("has uncommitted changes"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let why = reviewer_busy(&dir, repo, "feat").unwrap();
+        assert!(why.contains("uncommitted"), "{why}");
+        // committed reviewer work (clean worktree) is still refused
+        commit_all(&wt, "notes");
+        let why = reviewer_busy(&dir, repo, "feat").unwrap();
+        assert!(why.contains("commit(s) on branch 'feat'"), "{why}");
+    }
+
+    #[test]
+    fn remove_worktree_refuses_before_side_effects_then_force_removes() {
+        let (_g, dir, wt) = scratch_repo("rmorder");
+        let repo = "wta-test-no-such-repo";
+        // teardown.sh drops a marker OUTSIDE the worktree when it runs
+        let marker = dir.join("teardown-ran");
+        std::fs::create_dir_all(dir.join(".wta")).unwrap();
+        std::fs::write(dir.join(".wta/teardown.sh"), format!("touch '{}'\n", marker.display())).unwrap();
+        std::fs::write(wt.join("wip.txt"), "wip").unwrap();
+
+        let err = remove_worktree(repo, &dir, "feat", &wt, "feat", false, false).unwrap_err();
+        assert!(err.to_string().contains("uncommitted"), "{err}");
+        assert!(!marker.exists(), "teardown ran before the dirty check");
+        assert!(wt.join("wip.txt").exists(), "worktree touched on a refused rm");
+
+        let kept = remove_worktree(repo, &dir, "feat", &wt, "feat", true, false).unwrap();
+        assert!(!kept);
+        assert!(marker.exists(), "teardown did not run on force");
+        assert!(!wt.exists(), "worktree not removed on force");
+        assert!(run_git(&["show-ref", "--verify", "--quiet", "refs/heads/feat"], Some(&dir)).is_err());
+    }
+
+    #[test]
+    fn remove_worktree_keep_branch_keeps_unmerged_branch() {
+        let (_g, dir, wt) = scratch_repo("rmkeep");
+        let repo = "wta-test-no-such-repo";
+        std::fs::write(wt.join("a.txt"), "a").unwrap();
+        commit_all(&wt, "a");
+        // a plain non-forced rm refuses the unmerged branch
+        assert!(remove_worktree(repo, &dir, "feat", &wt, "feat", false, false).is_err());
+        assert!(wt.exists());
+        // compare's keep-branch mode removes the worktree and keeps the branch
+        let kept = remove_worktree(repo, &dir, "feat", &wt, "feat", false, true).unwrap();
+        assert!(kept);
+        assert!(!wt.exists());
+        assert!(run_git(&["show-ref", "--verify", "--quiet", "refs/heads/feat"], Some(&dir)).is_ok());
     }
 
     #[test]

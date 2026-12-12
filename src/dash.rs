@@ -1230,7 +1230,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                         app.modal = Modal::None;
                         let mut failed = Vec::new();
                         for t in &drop {
-                            if let Err(e) = worktree::rm_in(&repo, &root, t, false) {
+                            if let Err(e) = worktree::rm_keep_branch(&repo, &root, t) {
                                 failed.push(format!("{t} ({e})"));
                             }
                         }
@@ -4381,7 +4381,7 @@ fn render_compare(f: &mut Frame, app: &App, repo: &str, group: &str, sel: usize,
             Span::styled("y", Style::default().fg(RED)),
             Span::raw(" / "),
             Span::styled("n", Style::default().fg(GREEN)),
-            Span::styled("  (agents with unsaved work are kept)", dim),
+            Span::styled("  (agents with uncommitted work are kept)", dim),
         ]));
     } else {
         lines.push(Line::styled(
