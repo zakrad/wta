@@ -13,6 +13,7 @@ mod guard;
 mod notify;
 mod org;
 mod roles;
+mod selfpath;
 mod status;
 mod supervise;
 mod tmux;
@@ -115,8 +116,8 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Attach { task } => worktree::attach(&task)?,
         Command::Open { task } => worktree::open(&task)?,
-        Command::Review { builder, by, model, effort, decisions } => {
-            worktree::review(&builder, by.as_deref(), model.as_deref(), effort.as_deref(), decisions)?
+        Command::Review { builder, by, model, effort, decisions, replace } => {
+            worktree::review(&builder, by.as_deref(), model.as_deref(), effort.as_deref(), decisions, replace)?
         }
         Command::Task { task, new, json } => worktree::task_cmd(task.as_deref(), new, json)?,
         Command::Init => worktree::init()?,
@@ -179,28 +180,28 @@ fn main() -> anyhow::Result<()> {
             worktree::wait(&tasks, &until, any, &timeout, &poll, quiet)?
         }
         Command::Stop { task, session } => {
-            let task = match session.as_deref() {
+            // (name shown, name to resume by — a `repo/task` spec keeps its repo part)
+            let (task, spec) = match session.as_deref() {
                 // from inside the agent (⌥s): the session names the exact repo + task
                 Some(_) => {
                     let (repo, task) = copyview::resolve(None, session.as_deref())?;
                     worktree::stop_session(&repo, &task)?;
-                    task
+                    (task.clone(), task)
                 }
                 None => {
-                    let task = task.context("which agent? `wta stop <task>`")?;
-                    worktree::stop(&task)?;
-                    task
+                    let spec = task.context("which agent? `wta stop <task>`")?;
+                    (worktree::stop(&spec)?, spec)
                 }
             };
-            println!("stopped '{task}' — worktree kept; resume with `wta resume {task}`");
+            println!("stopped '{task}' — worktree kept; resume with `wta resume {spec}`");
         }
         Command::Copy { task, session } => copyview::run_cli(task.as_deref(), session.as_deref())?,
         Command::Switch { client, session, dir } => worktree::switch_session(&client, &session, &dir)?,
         Command::Config { key, value } => config_cmd(key, value)?,
         Command::Resume { task, fresh } => {
-            worktree::resume(&task, fresh)?;
-            let how = if fresh { "fresh conversation" } else { "continued" };
-            println!("resumed '{task}' ({how}) — attach with `wta attach {task}`");
+            let continued = worktree::resume(&task, fresh)?;
+            let how = if continued { "continued" } else { "fresh conversation" };
+            println!("resumed '{}' ({how}) — attach with `wta attach {task}`", worktree::task_of(&task));
         }
         Command::Push { task, pr } => {
             let summary = worktree::push(&task, pr)?;
@@ -211,7 +212,7 @@ fn main() -> anyhow::Result<()> {
             println!("{summary}");
             if rm {
                 worktree::rm(&task, false)?;
-                println!("removed '{task}' (landed)");
+                println!("removed '{}' (landed)", worktree::task_of(&task));
             }
         }
         Command::Rm { task, force } => worktree::rm(&task, force)?,

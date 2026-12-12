@@ -158,6 +158,10 @@ pub enum Command {
         /// work dropped, changes nobody asked for, and misread requests
         #[arg(long)]
         decisions: bool,
+        /// discard an existing review-<builder> agent even if it is running or has
+        /// uncommitted work
+        #[arg(long)]
+        replace: bool,
     },
     ///Show (or scaffold) an agent's checkable spec `.wta/task.md` (acceptance criteria + Final Summary)
     Task {
@@ -210,7 +214,7 @@ pub enum Command {
         /// run .wta/verify.sh in each member first
         #[arg(long)]
         verify: bool,
-        /// keep this member and remove the others (agents with uncommitted work are kept)
+        /// keep this member and remove the others (agents with uncommitted work or unmerged commits are kept)
         #[arg(long)]
         keep: Option<String>,
         #[arg(long)]

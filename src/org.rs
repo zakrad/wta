@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use crate::{cost, status, worktree};
 
 /// `wta tag <task> [+x | -x | x ...]` — no edits prints the tags.
-pub fn tag(task: &str, edits: &[String]) -> Result<()> {
-    let (repo, _, _) = worktree::locate(task)?;
+pub fn tag(spec: &str, edits: &[String]) -> Result<()> {
+    let worktree::Located { repo, task, .. } = worktree::locate(spec)?;
+    let task: &str = &task;
     let cur = status::read_state(&repo, task).map(|s| s.tags).unwrap_or_default();
     if edits.is_empty() {
         println!("{}", if cur.is_empty() { "(no tags)".to_string() } else { format!("#{}", cur.join(" #")) });
@@ -25,8 +26,9 @@ pub fn tag(task: &str, edits: &[String]) -> Result<()> {
 }
 
 /// `wta pin <task> [--off]`.
-pub fn pin(task: &str, off: bool) -> Result<()> {
-    let (repo, _, _) = worktree::locate(task)?;
+pub fn pin(spec: &str, off: bool) -> Result<()> {
+    let worktree::Located { repo, task, .. } = worktree::locate(spec)?;
+    let task: &str = &task;
     status::update(&repo, task, |s| s.pinned = !off)?;
     println!("{} '{task}'", if off { "unpinned" } else { "pinned" });
     Ok(())
@@ -91,7 +93,7 @@ pub fn compare(group: &str, verify: bool, keep: Option<&str>, json: bool) -> Res
             bail!("'{keep}' is not in group '{group}'");
         }
         for m in members.iter().filter(|m| m.task != keep) {
-            match worktree::rm_in(&repo, &root, &m.task, false) {
+            match worktree::rm_keep_branch(&repo, &root, &m.task) {
                 Ok(_) => println!("removed {}", m.task),
                 Err(e) => println!("kept {} — {e}", m.task),
             }

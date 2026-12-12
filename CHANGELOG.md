@@ -4,6 +4,49 @@ All notable changes to **wta** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.5] — 2026-12-12
+
+### Fixed
+- **Safe remove** — `wta rm` (and dashboard `D`) without force now refuses an agent
+  with uncommitted files or unmerged, unpushed commits BEFORE it kills the session or
+  runs `teardown.sh`, so answering `n` to the force prompt leaves the agent running.
+  Commits count as unsaved only when no other local branch or remote holds them.
+  `compare --keep` still removes a loser with commits, and keeps its branch.
+- **`wta review --replace`** — `wta review` no longer discards an existing
+  `review-<builder>` that is running or has uncommitted work or commits unless you pass `--replace`.
+- **Resume keeps the agent's command** — `wta resume`, `Enter`, account moves and
+  `supervise --failover` now relaunch the engine/role/model/effort and `--safe` the
+  agent was started with. Codex resumes with `resume --last`; engines with no known
+  resume flag start fresh with a note.
+- `wta stop`/`rm` with an unknown name now fail with `no such agent: X` (plus a "did you mean" hint) instead of adding a phantom dashboard row.
+- `attach`, `stop`, `send`, `wait`, `push`, `land`, `rm`, `loop`, `review` and `handoff` find the agent from any directory; use `<repo>/<task>` when the name exists in several repos.
+- **`WTA_HINT_BAR=0` / `hint_bar off` no longer drops** the in-session keys
+  (PgUp, Alt-[ ] o y s); it hides only the bar. `wta doctor` notes that these keys
+  exist only on the dedicated server.
+- **Queued diff comments survive a dash restart** — the `C` queue is saved per agent
+  under `~/.wta/state/<repo>/comments/`. `S` in the Diff tab sends it now, even if
+  the agent is not ready (never into a ▲ dialog; notes whose send fails are kept in
+  `comments/unsent/`).
+- **Hooks survive upgrades.** Hooks, the guard hook, `cron` and the tmux keys now use
+  the `wta` on PATH (e.g. `/opt/homebrew/bin/wta`) when it is the same binary, not the
+  versioned Cellar or `target/` path. `wta install-hooks` rewrites stale wta entries
+  (and `--global` also fixes account settings).
+- **`wta doctor` flags broken hooks** — FAIL when a wta hook in `~/.claude`, the repo or
+  an account's settings.json names a missing or non-executable binary, with the fix command.
+- **Stale guard hooks are found and fixed.** `wta doctor` checks each agent worktree's
+  guard hook, and `wta install-hooks` rewrites it when it names an old path.
+- **Recreate keeps the agent's setup** — the dashboard's resume-failed `r` (recreate)
+  now keeps the saved command, `--safe`, account, tags, pin and parent.
+- **`wta resume <name>` works from any directory** and says `fresh conversation` when
+  the engine cannot continue. `review`/`handoff` prefer the local branch of the repo you
+  are in.
+- **Queued comments wait out a dialog** — an agent at a dialog keeps its queue (the
+  dash says so once) instead of moving the notes to `unsent/`.
+- **`install-hooks` removes dead wta hooks** (any `status …` entry whose binary is
+  gone). `wta doctor` no longer hangs on an engine that ignores `--version`.
+- Failed lookups no longer leave empty repo folders in `~/.wta/state`; old empty ones
+  are cleaned up.
+
 ## [0.4.4] — 2026-11-16
 
 ### Added

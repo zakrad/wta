@@ -88,8 +88,8 @@ wta push refactor-2 --pr
 
 In the dashboard the three sit under one `⑂ refactor ×3` label. Press `=` on any of
 them for the same ranking (`v` runs every member's checks, `↵` keeps the selected one
-and removes the others). An agent with uncommitted work is never removed — `wta rm
-<task> --force` it by hand if you mean to.
+and removes the others). An agent with uncommitted work is never removed, and an
+unmerged branch is kept — `wta rm <task> --force` it by hand if you mean to.
 
 **Handoff** — migrate one agent's work into a fresh one:
 
@@ -146,6 +146,7 @@ Right: **Preview** (live, full-color capture of the agent's pane) and **Diff**
 | `B` | board view (columns by state) |
 | `=` | compare a fanout group, keep one |
 | `C` | Diff tab: comment on the cursor line (`Shift+↑↓` moves it) |
+| `S` | Diff tab: send the queued comments now, even if the agent is not ready (not while it is at a ▲ dialog) |
 | `A` | move the agent to the next Claude account |
 | `,` | settings |
 | `r` | refresh · `?` help · `q` quit |
@@ -207,8 +208,10 @@ move between columns, `j`/`k` inside one; `Enter` and the other keys work as usu
   real terminal. Type normally. **`Ctrl-q` detaches** back to wta (not tmux's
   `Ctrl-b d`). A thin status bar shows `repo › task` **plus the agent's live state glyph**
   (`⟳` working · `●` ready · `▲` needs you — the chip turns yellow) on the left, and key
-  chips on the right: `PgUp scroll · ⌥] next · ⌥y copy · ⌥s stop · ^q back`. Set `WTA_HINT_BAR=0` to hide the
-  bar entirely. On macOS `⌥` is the **left** Option key
+  chips on the right: `PgUp scroll · ⌥] next · ⌥y copy · ⌥s stop · ^q back`. Set `WTA_HINT_BAR=0` (or `hint_bar`
+  off) to hide the bar entirely; the keys stay bound. The keys exist only on wta's
+  dedicated tmux server: with `--server default` wta binds no keys on your tmux
+  (`wta doctor` notes this). On macOS `⌥` is the **left** Option key
   (WezTerm/iTerm send it as Alt; the right one composes accents).
 - **Stop from inside** — **`Alt-s` (macOS: left `⌥s`) while attached** asks
   `stop repo › task? (y/n)`. On `y` it does what `wta stop` does: the session ends, the
@@ -273,7 +276,8 @@ move between columns, `j`/`k` inside one; `Enter` and the other keys work as usu
   writes a note on that line. wta sends it to the agent as
   `` Review comment on your diff — src/auth.rs:42 (`code`): <note> ``. Add as many as you
   like: they wait (`✎N`) and go together in one message when the agent is `●` ready,
-  so you never type into a busy agent.
+  so you never type into a busy agent. `S` sends them now, ready or not. The queue is
+  saved under `~/.wta/state/<repo>/comments/`, so it survives quitting the dash.
 - **Compare a fanout** — `=` in the dash or `wta compare <group>`. See
   [Creating agents](#creating-agents).
 - **Mergeability matrix** — `m` in the dash or `wta matrix`. A pairwise grid of
@@ -334,6 +338,11 @@ builder's branch:
 wta review fix-auth                         # spawns review-fix-auth on fix-auth's branch
 wta review fix-auth --by "claude --model haiku"   # use a cheaper/different model
 ```
+
+If `review-fix-auth` already exists and its session is still open (even idle after
+its verdict), or it has uncommitted work or its own commits, `wta review` refuses.
+To re-review after the builder's fixes, run `wta review fix-auth --replace`: it
+discards the old reviewer and starts a fresh review.
 
 The reviewer gets a prompt to inspect the diff vs base, run the tests, and end
 with `REVIEW: PASS` or `REVIEW: FAIL`. Watch it in `wta dash` like any agent.
@@ -650,7 +659,7 @@ already export in your shell keeps winning; the file just supplies your defaults
 | `agent`     | default agent CLI for `wta new`                 | `WTA_AGENT_CMD`  |
 | `model`     | default `--model` for new agents                | (none)           |
 | `effort`    | default `--effort` (low/medium/high/xhigh/max)  | (none)           |
-| `hint_bar`  | green hint bar in sessions (on/off)             | `WTA_HINT_BAR`   |
+| `hint_bar`  | green hint bar in sessions (on/off; keys stay)  | `WTA_HINT_BAR`   |
 | `open_mode` | editor launch: auto / window / inline           | `WTA_OPEN_TMUX`  |
 
 In the page: `↑↓` move, **Enter** edits a text field or cycles an enum (`←→` too),
@@ -687,7 +696,11 @@ an agent **finishes a turn** (Stop) or **asks a question** (Notification), `wta`
 
 It fires **once per turn** (not by polling), for wta-managed agents only (gated on
 `WTA_TASK`, so plain `claude` sessions that share the global hooks stay silent).
-Hooks are appended, never clobbered — your existing hooks are left intact.
+Hooks are appended, never clobbered — your existing hooks are left intact. The hook
+runs the `wta` on your PATH when that is the same binary (so a `brew upgrade` doesn't
+break it); re-running `install-hooks` rewrites a wta hook that names an old path, including
+the guard hook in this repo's agent worktrees. A symlinked account `settings.json` is
+skipped.
 
 The toast is drawn *inside* the terminal via `tmux display-popup` — no macOS
 notification, no permissions — so it shows regardless of your OS notification
@@ -714,6 +727,17 @@ wta rm fix-auth        # destroy: session + worktree + branch
 wta rm fix-auth --force # also discard uncommitted work / an unmerged branch
 ```
 
+Without `--force`, `rm` checks first and changes nothing (the session keeps running)
+when the worktree has uncommitted/untracked files, or its branch has commits that no
+other local branch or remote holds.
+
+- **From any directory** — `attach`, `stop`, `resume`, `send`, `wait`, `push`, `land`,
+  `rm`, `loop`, `review`, `handoff`, `tag`, `pin` and `account use` find the agent by
+  name in any repo. Inside a repo, its own agent wins. If two repos have an agent with
+  that name, use `<repo>/<task>` (e.g. `wta stop api/fix-auth`); when two repos share
+  a dir name, the error lists the repo id to use instead. From outside its repo, an
+  agent is found through its state file. A wrong name fails
+  with `no such agent: X` and a "did you mean" hint; it never creates a dashboard row.
 - **Persistence** — sessions survive closing the terminal and laptop sleep. A
   reboot ends them, but the worktrees remain; `Enter` (or `resume`) re-spawns and
   `--continue`s the previous conversation.
@@ -885,8 +909,15 @@ WTA_AGENT_CMD=aider wta new thing
 WTA_AGENT_CMD=bash  wta new scratch                    # kick the tyres, no tokens
 ```
 
-`--continue`-style resume is Claude's default; set `WTA_AGENT_RESUME_ARGS` for
-another CLI (or empty to just relaunch it).
+Resume relaunches the command the agent was started with (engine, `--role`,
+`--model`, `--effort`, `--safe`), then adds the engine's resume flag: claude
+`--continue`, codex `resume --last`. Other engines start a fresh conversation (wta
+says so). Set `WTA_AGENT_RESUME_ARGS` to give the flag yourself (or empty to just
+relaunch it). Agents from before this change have no saved command: they resume with
+the current `WTA_AGENT_CMD` and `--continue`, as before. Args after `--` in `wta new`
+apply to the first launch only; use `--role`, `--model` or `WTA_AGENT_CMD` for a flag
+that must stay on resume. `WTA_SKIP_PERMISSIONS=0` still turns the permission bypass
+off on every resume.
 
 ### Status detection for any agent (screen manifests)
 
@@ -966,8 +997,8 @@ all work with any CLI. A couple of conveniences lean **Claude Code**:
 - **Auto-trust-dismiss** (`WTA_AUTO_TRUST`) only matches Claude's folder-trust
   prompt; it's a harmless no-op for other agents.
 
-The defaults also lean Claude — `WTA_AGENT_CMD=claude`,
-`WTA_AGENT_RESUME_ARGS=--continue`, and `CLAUDE.local.md`/`.mcp.json` in
+The defaults also lean Claude — `WTA_AGENT_CMD=claude`, a per-engine resume
+flag (claude `--continue`, codex `resume --last`, others start fresh), and `CLAUDE.local.md`/`.mcp.json` in
 `WTA_CONTEXT_FILES`. Override them for your CLI and everything else works.
 
 ---
@@ -990,7 +1021,9 @@ It prints, with ✓ / ✗ marks:
   you expect and not a stale default. A missing binary shows ✗ NOT FOUND on PATH.
 - **claude hooks** — whether `wta status` hooks are wired globally / in this repo
   (optional: they make Claude's `▲ needs-input` instant; other engines use screen
-  manifests regardless).
+  manifests regardless). A ✗ FAIL line means a wta hook (global, repo, account
+  or an agent worktree's guard hook) names a binary that is gone, e.g. after an
+  upgrade; run the `wta install-hooks` command it prints to rewrite it.
 - **claude history** (info) — `cleanupPeriodDays` from `~/.claude/settings.json`
   (unset = Claude Code's 30-day default). Agents idle longer than that can't
   `--continue`; resume them with `--fresh`.
@@ -1033,7 +1066,7 @@ integrate:  api web ; wta wait api web --all --until idle && wta new $@ -- "wire
 | Var | Default | What |
 |---|---|---|
 | `WTA_AGENT_CMD` | `claude` | agent CLI started in each session (multi-word OK) |
-| `WTA_AGENT_RESUME_ARGS` | `--continue` | args appended when resuming (empty = none) |
+| `WTA_AGENT_RESUME_ARGS` | per engine (claude `--continue`, codex `resume --last`) | args appended when resuming (empty = none) |
 | `WTA_REVIEW_AGENT_CMD` | `$WTA_AGENT_CMD` | agent CLI for `wta review` |
 | `WTA_WORKTREE_DIR` | `.agents` | where worktrees live under the repo root |
 | `WTA_BRANCH_PREFIX` | `` (none) | prefix for a new agent's branch — empty = the bare task name; set `agent/` to restore the old naming |

@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Metadata sidecar for an agent — the `dash` reads these for the (optional)
@@ -40,9 +40,23 @@ pub struct AgentState {
     pub sleeping: bool, // stopped on purpose (`s`) — dimmed `z` until resumed
     #[serde(default)]
     pub account: Option<String>, // Claude account (`wta account`) — its CLAUDE_CONFIG_DIR is set in the pane
+    #[serde(default)]
+    pub agent_cmd: Option<Vec<String>>, // tokenized agent command at spawn (role engine + --model/--effort) — reused on resume
+    #[serde(default)]
+    pub skip_permissions: Option<bool>, // permission bypass at spawn (false = `--safe`) — reused on resume; None = read env
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests point `~/.wta` at a temp dir (per thread), so they never touch real state.
+    pub static TEST_WTA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn wta_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = TEST_WTA_DIR.with(|d| d.borrow().clone()) {
+        return Ok(d);
+    }
     let home = dirs::home_dir().context("cannot locate home directory")?;
     Ok(home.join(".wta"))
 }
@@ -51,11 +65,11 @@ fn state_root() -> Result<PathBuf> {
     Ok(wta_dir()?.join("state"))
 }
 
-/// Per-repo state directory `~/.wta/state/<repo>/`.
+/// Per-repo state directory `~/.wta/state/<repo>/`. Only a path: it is not created
+/// here, so a lookup (e.g. from outside a repo) never leaves an empty phantom repo
+/// dir. Each write makes its parent dir first.
 pub fn repo_dir(repo: &str) -> Result<PathBuf> {
-    let d = state_root()?.join(repo);
-    std::fs::create_dir_all(&d).ok();
-    Ok(d)
+    Ok(state_root()?.join(repo))
 }
 
 pub fn state_path(repo: &str, task: &str) -> Result<PathBuf> {
@@ -69,6 +83,68 @@ pub fn remove_state(repo: &str, task: &str) {
     if let Ok(p) = state_path(repo, task) {
         let _ = std::fs::remove_file(p);
     }
+    if let Ok(p) = comments_path(repo, task) {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Ok(p) = unsent_comments_path(repo, task) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+// ---- queued diff comments (dash `C`), a sidecar so hooks that rewrite the state file
+// never clobber them; under `comments/` so `read_states` doesn't try to parse them ----
+
+/// `~/.wta/state/<repo>/comments/<task>.json` — the agent's queued review notes.
+/// The dir is made on the first write, not here.
+fn comments_path(repo: &str, task: &str) -> Result<PathBuf> {
+    let d = repo_dir(repo)?.join("comments");
+    Ok(d.join(format!("{}.json", crate::tmux::sanitize_task(task))))
+}
+
+/// `~/.wta/state/<repo>/comments/unsent/<task>.json` — notes whose send failed.
+/// Kept apart so they are never sent again on their own (the text may already sit
+/// in the agent's input box).
+fn unsent_comments_path(repo: &str, task: &str) -> Result<PathBuf> {
+    let d = repo_dir(repo)?.join("comments").join("unsent");
+    Ok(d.join(format!("{}.json", crate::tmux::sanitize_task(task))))
+}
+
+fn read_comments_at(path: &std::path::Path) -> Vec<String> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Write the queue; an empty queue removes the file.
+fn write_comments_at(path: &std::path::Path, notes: &[String]) -> Result<()> {
+    if notes.is_empty() {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => return Ok(()),
+        }
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    atomic_write(path, &serde_json::to_vec_pretty(notes)?)?;
+    Ok(())
+}
+
+/// The agent's queued diff comments (empty if none).
+pub fn read_comments(repo: &str, task: &str) -> Vec<String> {
+    comments_path(repo, task).map(|p| read_comments_at(&p)).unwrap_or_default()
+}
+
+/// Replace the agent's queued diff comments (empty clears them).
+pub fn write_comments(repo: &str, task: &str, notes: &[String]) -> Result<()> {
+    write_comments_at(&comments_path(repo, task)?, notes)
+}
+
+/// Keep notes whose send failed (added to any kept before); returns the file path.
+pub fn save_unsent_comments(repo: &str, task: &str, notes: &[String]) -> Result<PathBuf> {
+    let p = unsent_comments_path(repo, task)?;
+    let mut all = read_comments_at(&p);
+    all.extend(notes.iter().cloned());
+    write_comments_at(&p, &all)?;
+    Ok(p)
 }
 
 fn now_unix() -> u64 {
@@ -90,6 +166,9 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 
 fn save(st: &AgentState) -> Result<()> {
     let final_path = state_path(&st.repo, &st.task)?;
+    if let Some(d) = final_path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
     atomic_write(&final_path, &serde_json::to_vec_pretty(st)?)?;
     Ok(())
 }
@@ -354,11 +433,29 @@ pub fn read_all_states() -> Result<Vec<AgentState>> {
     for entry in entries.flatten() {
         if entry.path().is_dir() {
             if let Some(repo) = entry.file_name().to_str() {
-                out.extend(read_states(repo)?);
+                let states = read_states(repo)?;
+                if states.is_empty() {
+                    prune_phantom_repo_dir(&entry.path());
+                }
+                out.extend(states);
             }
         }
     }
     Ok(out)
+}
+
+/// Remove an empty per-repo state dir left by older versions (they made one on every
+/// lookup, even from outside a repo). `remove_dir` fails on a non-empty dir, and a dir
+/// changed in the last hour is kept, so a writer that just made it is not raced.
+fn prune_phantom_repo_dir(dir: &Path) {
+    let old = std::fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+    if old {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 // ---- per-client "last agent" for Alt-o (the switch toggle) ----
@@ -422,19 +519,63 @@ pub fn write_order(repo: &str, map: &HashMap<String, u32>) -> Result<()> {
     Ok(())
 }
 
+/// `wta install-hooks [--global]`. Writes the PATH `wta` when it is this binary (see
+/// `selfpath`), and rewrites wta hooks that name an old path. `--global` also refreshes
+/// `~/.wta/accounts/*/settings.json` (copies of your settings, made by `account add`).
+/// Inside a repo it also fixes stale guard hooks in the agent worktrees.
 pub fn install_hooks(global: bool) -> Result<()> {
-    let self_path = std::env::current_exe().context("cannot resolve own path")?;
-    let self_str = self_path.to_string_lossy();
+    let exe = crate::selfpath::stable_exe().context("cannot resolve own path")?;
+    let exe = exe.to_string_lossy();
     let target = if global {
         dirs::home_dir().context("no home dir")?.join(".claude/settings.json")
     } else {
         crate::worktree::repo_root()?.join(".claude/settings.json")
     };
+    write_status_hooks(&target, &exe)?;
+    println!("wrote wta hooks into {}", target.display());
+    if global {
+        refresh_account_hooks(&crate::account::list(), &exe);
+    }
+    // the guard hook lives in each worktree's settings.local.json; fix stale paths there
+    if let Ok(root) = crate::worktree::repo_root() {
+        for f in crate::guard::refresh_worktrees(&root) {
+            println!("rewrote stale guard hook in {}", f.display());
+        }
+    }
+    Ok(())
+}
 
+/// Refresh wta hooks in each account's `settings.json`. A symlinked file (shared with
+/// another settings file) is skipped: the atomic rename would replace the link with a copy.
+fn refresh_account_hooks(accounts: &[(String, std::path::PathBuf)], exe: &str) -> Vec<std::path::PathBuf> {
+    let mut done = Vec::new();
+    for (name, dir) in accounts {
+        let s = dir.join("settings.json");
+        match std::fs::symlink_metadata(&s) {
+            Err(_) => continue,
+            Ok(m) if m.file_type().is_symlink() => {
+                println!("skipped {} (account {name}): it is a symlink", s.display());
+                continue;
+            }
+            Ok(_) => {}
+        }
+        match write_status_hooks(&s, exe) {
+            Ok(()) => {
+                println!("wrote wta hooks into {} (account {name})", s.display());
+                done.push(s);
+            }
+            Err(e) => eprintln!("skipped account {name}: {e}"),
+        }
+    }
+    done
+}
+
+/// Merge wta's status hooks (`<exe> status <state>`) into one Claude settings file.
+fn write_status_hooks(target: &std::path::Path, exe: &str) -> Result<()> {
     // Fail CLOSED: never clobber an existing settings.json we can't parse — it may
     // hold permissions.deny / env / model / non-wta hooks we'd silently destroy.
     let mut root: serde_json::Value = if target.exists() {
-        let bytes = std::fs::read(&target)?;
+        let bytes = std::fs::read(target)?;
         serde_json::from_slice(&bytes).with_context(|| {
             format!(
                 "{} exists but is not valid JSON — refusing to overwrite it. Fix or move it, then re-run.",
@@ -453,27 +594,201 @@ pub fn install_hooks(global: bool) -> Result<()> {
     }
     let hooks = hooks.as_object_mut().unwrap();
     for (event, state) in [("UserPromptSubmit", "running"), ("Notification", "needs_input"), ("Stop", "waiting")] {
-        let cmd = format!("{self_str} status {state}");
+        let sub = format!("status {state}");
+        let cmd = format!("{exe} {sub}");
         let arr = hooks.entry(event).or_insert_with(|| serde_json::json!([]));
         if !arr.is_array() {
             *arr = serde_json::json!([]);
         }
-        let list = arr.as_array_mut().unwrap();
-        let already = list.iter().any(|group| {
-            group
-                .get("hooks")
-                .and_then(|h| h.as_array())
-                .map(|hs| hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()) == Some(cmd.as_str())))
-                .unwrap_or(false)
-        });
-        if !already {
-            list.push(serde_json::json!({ "hooks": [{ "type": "command", "command": cmd }] }));
-        }
+        // a wta entry naming an old path is rewritten in place, not left beside ours
+        let group = serde_json::json!({ "hooks": [{ "type": "command", "command": cmd }] });
+        crate::selfpath::upsert_hook(arr.as_array_mut().unwrap(), &cmd, &sub, group);
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    atomic_write(&target, &serde_json::to_vec_pretty(&root)?)?;
-    println!("wrote wta hooks into {}", target.display());
+    atomic_write(target, &serde_json::to_vec_pretty(&root)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsent_comments_kept_apart() {
+        let dir = std::env::temp_dir().join(format!("wta-unsent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        save_unsent_comments("r", "t", &["a".to_string()]).unwrap();
+        let p = save_unsent_comments("r", "t", &["b".to_string()]).unwrap();
+        assert_eq!(read_comments_at(&p), vec!["a".to_string(), "b".to_string()]);
+        assert!(read_comments("r", "t").is_empty()); // never re-sent on its own
+        remove_state("r", "t");
+        assert!(!p.exists());
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comments_save_load_clear() {
+        let dir = std::env::temp_dir().join(format!("wta-comments-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("task.json");
+        // no file yet → empty queue
+        assert!(read_comments_at(&p).is_empty());
+        let notes = vec!["src/a.rs:3: rename".to_string(), "src/b.rs:9 (`x`): why?".to_string()];
+        write_comments_at(&p, &notes).unwrap();
+        assert_eq!(read_comments_at(&p), notes);
+        // overwrite with a longer queue
+        let mut more = notes.clone();
+        more.push("src/c.rs:1: typo".into());
+        write_comments_at(&p, &more).unwrap();
+        assert_eq!(read_comments_at(&p), more);
+        // empty clears the file; clearing again is fine
+        write_comments_at(&p, &[]).unwrap();
+        assert!(!p.exists());
+        write_comments_at(&p, &[]).unwrap();
+        assert!(read_comments_at(&p).is_empty());
+        // a corrupt file reads as empty instead of failing
+        std::fs::write(&p, b"{not json").unwrap();
+        assert!(read_comments_at(&p).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_hooks_refreshed_but_symlinks_skipped() {
+        let d = std::env::temp_dir().join(format!("wta-acct-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (a, b, c) = (d.join("a"), d.join("b"), d.join("c"));
+        for x in [&a, &b, &c] {
+            std::fs::create_dir_all(x).unwrap();
+        }
+        std::fs::write(a.join("settings.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/gone/wta status waiting"}]}]}}"#).unwrap();
+        let shared = d.join("shared.json");
+        std::fs::write(&shared, "{}").unwrap();
+        std::os::unix::fs::symlink(&shared, b.join("settings.json")).unwrap();
+        // c has no settings.json: skipped
+        let accts = vec![("a".to_string(), a.clone()), ("b".to_string(), b.clone()), ("c".to_string(), c)];
+        let done = refresh_account_hooks(&accts, "/new/wta");
+        assert_eq!(done, vec![a.join("settings.json")]);
+        let body = std::fs::read_to_string(a.join("settings.json")).unwrap();
+        assert!(body.contains("/new/wta status waiting") && !body.contains("/gone/wta"));
+        assert!(std::fs::symlink_metadata(b.join("settings.json")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_status_hooks_rewrites_stale_path_and_keeps_others() {
+        let d = std::env::temp_dir().join(format!("wta-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let s = d.join("settings.json");
+        std::fs::write(
+            &s,
+            r#"{"model":"x","hooks":{"Stop":[{"hooks":[{"type":"command","command":"/gone/target/release/wta status waiting"},{"type":"command","command":"echo mine"}]}]}}"#,
+        )
+        .unwrap();
+        write_status_hooks(&s, "/opt/homebrew/bin/wta").unwrap();
+        write_status_hooks(&s, "/opt/homebrew/bin/wta").unwrap(); // idempotent
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&s).unwrap()).unwrap();
+        assert_eq!(v["model"], "x");
+        let stop = v["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert_eq!(stop[0]["hooks"][0]["command"], "/opt/homebrew/bin/wta status waiting");
+        assert_eq!(stop[0]["hooks"][1]["command"], "echo mine");
+        assert_eq!(v["hooks"]["Notification"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "/opt/homebrew/bin/wta status running");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_status_hooks_drops_dead_hooks_with_other_states() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("wta-hooks-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("wta");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = d.join("settings.json");
+        std::fs::write(
+            &s,
+            r#"{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"/old/wta status needs-input"},{"type":"command","command":"echo mine"}]}],
+                "Stop":[{"hooks":[{"type":"command","command":"/old/wta status stop"}]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(crate::selfpath::broken_hook_bins(&s), vec!["/old/wta".to_string()]);
+        let exe = exe.to_string_lossy();
+        write_status_hooks(&s, &exe).unwrap();
+        assert!(crate::selfpath::broken_hook_bins(&s).is_empty(), "doctor is clean after install-hooks");
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&s).unwrap()).unwrap();
+        let n = v["hooks"]["Notification"].as_array().unwrap();
+        assert_eq!(n.len(), 2);
+        assert_eq!(n[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(n[0]["hooks"][0]["command"], "echo mine");
+        assert_eq!(n[1]["hooks"][0]["command"], format!("{exe} status needs_input"));
+        let stop = v["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert_eq!(stop[0]["hooks"][0]["command"], format!("{exe} status waiting"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lookups_do_not_create_repo_dir_but_writes_do() {
+        let dir = std::env::temp_dir().join(format!("wta-phantom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let rd = repo_dir("ghost").unwrap();
+        assert!(read_state("ghost", "t").is_none());
+        assert!(read_states("ghost").unwrap().is_empty());
+        assert!(read_comments("ghost", "t").is_empty());
+        assert!(read_order("ghost").is_empty());
+        assert!(base_of("ghost", "t").is_none());
+        remove_state("ghost", "t");
+        write_comments("ghost", "t", &[]).unwrap(); // clearing an empty queue writes nothing
+        assert!(!rd.exists(), "a lookup must not leave a phantom repo dir");
+        // every write path makes the dir itself
+        record("r1", "t", "running", "/x").unwrap();
+        assert_eq!(read_state("r1", "t").unwrap().status, "running");
+        update("r2", "t", |s| s.pinned = true).unwrap();
+        assert!(read_state("r2", "t").is_some());
+        write_comments("r3", "t", &["n".to_string()]).unwrap();
+        assert_eq!(read_comments("r3", "t"), vec!["n".to_string()]);
+        write_order("r4", &HashMap::from([("t".to_string(), 1)])).unwrap();
+        assert_eq!(read_order("r4").get("t"), Some(&1));
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_all_states_prunes_old_empty_repo_dirs() {
+        let dir = std::env::temp_dir().join(format!("wta-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let root = state_root().unwrap();
+        let age = |p: &Path| {
+            let t = SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+            std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        };
+        let old_empty = root.join("old-ghost");
+        let new_empty = root.join("new-ghost");
+        let old_other = root.join("old-other");
+        std::fs::create_dir_all(&old_empty).unwrap();
+        std::fs::create_dir_all(&new_empty).unwrap();
+        std::fs::create_dir_all(old_other.join("comments")).unwrap(); // not empty: kept
+        age(&old_empty);
+        age(&old_other);
+        record("live", "t", "running", "/x").unwrap();
+        age(&repo_dir("live").unwrap());
+        let all = read_all_states().unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(!old_empty.exists(), "an old empty repo dir is pruned");
+        assert!(new_empty.exists(), "a fresh dir may be a writer's: kept");
+        assert!(old_other.exists(), "a non-empty dir is kept");
+        assert!(repo_dir("live").unwrap().exists());
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

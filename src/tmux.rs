@@ -40,6 +40,24 @@ pub(crate) fn server_label() -> String {
     }
 }
 
+/// True when `WTA_HINT_BAR` turns the status bar off ("0"). Keys stay bound either way.
+fn hint_bar_off(val: Option<&str>) -> bool {
+    val == Some("0")
+}
+
+/// A note for `wta doctor` when wta runs on the user's own tmux server: wta never binds
+/// keys there, so the in-session keys exist only on the dedicated server.
+pub(crate) fn keys_note() -> Option<&'static str> {
+    keys_note_for(dedicated())
+}
+
+fn keys_note_for(dedicated: bool) -> Option<&'static str> {
+    (!dedicated).then_some(
+        "in-session keys (PgUp, Alt-[ ] o y s, Ctrl-q) are bound only on the \
+         dedicated wta server; drop `--server default` / unset WTA_TMUX_SOCKET to get them",
+    )
+}
+
 /// `tmux -V` output (e.g. "tmux 3.4"), or None if the binary isn't found.
 pub fn version() -> Option<String> {
     let out = Command::new("tmux").arg("-V").output().ok()?;
@@ -123,17 +141,18 @@ fn ensure_hint_bar(name: &str) {
     if !dedicated() {
         return;
     }
+    // The keys work with or without the bar: the bar only shows them.
+    ensure_scroll_keys();
+    ensure_copy_key();
+    ensure_switch_keys();
+    ensure_stop_key();
     // Opt out once the keys are muscle memory: no bar at all while attached.
-    if std::env::var("WTA_HINT_BAR").map(|v| v == "0").unwrap_or(false) {
+    if hint_bar_off(std::env::var("WTA_HINT_BAR").ok().as_deref()) {
         let _ = tmux().args(["set-option", "-g", "status", "off"]).status();
         return;
     }
     // Drop any stale per-session `status` override so the session inherits the bar.
     let _ = tmux().args(["set-option", "-u", "-t", name, "status"]).status();
-    ensure_scroll_keys();
-    ensure_copy_key();
-    ensure_switch_keys();
-    ensure_stop_key();
     // macOS shows ⌥/^ (WezTerm/iTerm/Terminal all send left-Option as Alt/Meta);
     // elsewhere tmux's own M-/C- spelling.
     let (alt_y, ctrl_q) = if cfg!(target_os = "macos") { ("⌥y", "^q") } else { ("M-y", "C-q") };
@@ -306,9 +325,7 @@ fn ensure_switch_keys() {
     if !dedicated() {
         return;
     }
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "wta".into());
+    let exe = crate::selfpath::stable_exe_str();
     let sh = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     for (key, dir) in [("M-]", "next"), ("M-[", "prev"), ("M-o", "last")] {
         let cmd = format!(
@@ -331,9 +348,7 @@ fn ensure_stop_key() {
     if !dedicated() {
         return;
     }
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "wta".into());
+    let exe = crate::selfpath::stable_exe_str();
     // single-quoted for tmux (no `$`/`~` expansion), double-quoted for the shell
     // 0.4.1–0.4.2 bound M-x; drop it so the old key does nothing on our server
     let _ = tmux().args(["unbind-key", "-n", "M-x"]).stderr(Stdio::null()).status();
@@ -364,9 +379,7 @@ fn ensure_copy_key() {
     if !dedicated() {
         return;
     }
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "wta".into());
+    let exe = crate::selfpath::stable_exe_str();
     let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let cmd = format!(
         "tmux -L {sock} display-popup -c '#{{client_name}}' -E -w 96% -h 96% -T ' copy mode · q closes ' \
@@ -563,6 +576,20 @@ pub fn pane_is_idle(name: &str) -> bool {
     }
 }
 
+/// `send_text` stopped BEFORE it typed anything (the pane was at a dialog), so the
+/// caller can safely keep or retry the text. Any other `send_text` error may come
+/// after the text was typed. Find it with `err.downcast_ref::<NotTyped>()`.
+#[derive(Debug)]
+pub struct NotTyped(pub String);
+
+impl std::fmt::Display for NotTyped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotTyped {}
+
 /// Type `text` into a session and submit it, hardened against races with a live
 /// agent TUI: literal → settle → echo-confirm → Enter → **consumption-confirm**. Only
 /// presses Enter once the typed text is confirmed on screen, so a dropped burst becomes
@@ -571,6 +598,10 @@ pub fn pane_is_idle(name: &str) -> bool {
 /// pane" is not "the agent consumed the turn" (it may sit at a multiline prompt). Used by
 /// the dashboard quick-send, the peer relay (`wta send`), and the Telegram bridge.
 pub fn send_text(name: &str, text: &str) -> Result<bool> {
+    // Never type into a dialog: a select menu takes digits as choices.
+    if capture(name).map(|p| looks_interactive_dialog(&p)).unwrap_or(false) {
+        return Err(NotTyped(format!("send aborted: '{name}' is at a prompt/dialog")).into());
+    }
     send_literal(name, text)?;
     // let the editor drain the burst before Enter arrives as a distinct event
     sleep(Duration::from_millis(60));
@@ -687,6 +718,29 @@ pub fn attach_blocking(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_typed_survives_anyhow_and_keeps_its_message() {
+        let e: anyhow::Error = NotTyped("send aborted: 'x' is at a prompt/dialog".into()).into();
+        assert!(e.downcast_ref::<NotTyped>().is_some());
+        assert_eq!(e.to_string(), "send aborted: 'x' is at a prompt/dialog");
+        // a plain error (may come after typing) is not NotTyped
+        let e = anyhow::anyhow!("send aborted: 'x' did not echo typed text");
+        assert!(e.downcast_ref::<NotTyped>().is_none());
+    }
+
+    #[test]
+    fn hint_bar_off_only_on_zero() {
+        assert!(hint_bar_off(Some("0")));
+        assert!(!hint_bar_off(Some("1")));
+        assert!(!hint_bar_off(None));
+    }
+
+    #[test]
+    fn keys_note_only_off_the_dedicated_server() {
+        assert!(keys_note_for(true).is_none());
+        assert!(keys_note_for(false).unwrap().contains("dedicated"));
+    }
 
     #[test]
     fn dialog_guard_flags_prompts_but_not_normal_output() {

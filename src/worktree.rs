@@ -93,14 +93,71 @@ fn agent_cmd() -> String {
     env_or("WTA_AGENT_CMD", "claude")
 }
 /// Args appended to the agent command when *resuming* a stopped agent, so it
-/// continues the previous conversation instead of starting fresh. Default is
-/// Claude Code's `--continue` (continues the latest session in that directory).
-/// Set empty to just relaunch the agent with no resume flag.
-fn resume_args() -> Vec<String> {
-    env_or("WTA_AGENT_RESUME_ARGS", "--continue")
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect()
+/// continues the previous conversation in its dir instead of starting fresh. Per
+/// engine: claude → `--continue`, codex → `resume --last`. `override_args`
+/// (`WTA_AGENT_RESUME_ARGS`, may be empty) wins. `None` = no known resume flag for
+/// this engine: relaunch it fresh.
+fn resume_args_for(prog: &str, override_args: Option<&str>) -> Option<Vec<String>> {
+    if let Some(a) = override_args {
+        return Some(a.split_whitespace().map(String::from).collect());
+    }
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    if crate::roles::is_claude(prog) {
+        Some(vec!["--continue".into()])
+    } else if base == "codex" {
+        Some(vec!["resume".into(), "--last".into()])
+    } else {
+        None
+    }
+}
+
+/// Permission bypass from the env: ON unless `WTA_SKIP_PERMISSIONS=0` (`--safe`).
+fn env_skip_permissions() -> bool {
+    std::env::var("WTA_SKIP_PERMISSIONS").map(|v| v != "0").unwrap_or(true)
+}
+
+/// How an agent is launched: its tokenized command (engine + role model/effort)
+/// and whether permission prompts are skipped.
+#[derive(Clone, Debug, PartialEq)]
+struct Launch {
+    cmd: Vec<String>,
+    skip_perms: bool,
+}
+
+impl Launch {
+    /// From the current env (`WTA_AGENT_CMD`, `WTA_SKIP_PERMISSIONS`) — used at spawn.
+    fn from_env() -> Launch {
+        Launch { cmd: agent_cmd().split_whitespace().map(String::from).collect(), skip_perms: env_skip_permissions() }
+    }
+    /// What the agent was spawned with (saved in its state), so a resume keeps its
+    /// engine/model/`--safe`. Old state files without it fall back to the env. The env
+    /// can only make it safer: `WTA_SKIP_PERMISSIONS=0` turns the bypass off for every
+    /// resume, even for agents spawned with it on.
+    fn for_agent(st: Option<&status::AgentState>) -> Launch {
+        let env = Launch::from_env();
+        Launch {
+            cmd: st.and_then(|s| s.agent_cmd.clone()).filter(|c| !c.is_empty()).unwrap_or(env.cmd),
+            skip_perms: st.and_then(|s| s.skip_permissions).unwrap_or(env.skip_perms) && env.skip_perms,
+        }
+    }
+    fn prog(&self) -> &str {
+        self.cmd.first().map(String::as_str).unwrap_or("")
+    }
+    fn is_claude(&self) -> bool {
+        crate::roles::is_claude(self.prog())
+    }
+    /// The agent's argv: command, then the permission bypass (claude only), then `tail`.
+    fn argv(&self, tail: &[String]) -> Vec<String> {
+        let mut v = self.cmd.clone();
+        // Permission bypass is ON BY DEFAULT for the claude CLI (Claude's flag is
+        // `--dangerously-skip-permissions`) — agents run in isolated worktrees. Opt out
+        // per-agent with `wta new --safe`, or globally with WTA_SKIP_PERMISSIONS=0.
+        if self.is_claude() && self.skip_perms {
+            v.push("--dangerously-skip-permissions".to_string());
+        }
+        v.extend_from_slice(tail);
+        v
+    }
 }
 fn context_files() -> Vec<String> {
     let mut v: Vec<String> = env_or("WTA_CONTEXT_FILES", "CLAUDE.local.md .env .env.local .mcp.json")
@@ -371,7 +428,7 @@ fn port_base(idx: u32) -> u32 {
 /// Build the tmux pane command: `env WTA_TASK=… WTA_REPO=… WTA_INDEX=… WTA_PORT_BASE=… <agent_cmd> <tail…>`.
 /// The `env` wrapper lets the agent's Claude Code hooks (`wta status`) record
 /// state under the right repo + task, and gives the agent its isolation slot.
-fn agent_argv(repo: &str, task: &str, idx: u32, tail: &[String]) -> (String, Vec<String>) {
+fn agent_argv(repo: &str, task: &str, idx: u32, launch: &Launch, tail: &[String]) -> (String, Vec<String>) {
     let mut extra = vec![
         format!("WTA_TASK={task}"),
         format!("WTA_REPO={repo}"),
@@ -386,17 +443,8 @@ fn agent_argv(repo: &str, task: &str, idx: u32, tail: &[String]) -> (String, Vec
         extra.push(format!("CLAUDE_CONFIG_DIR={}", dir.display()));
     }
     // tmux execs program+args directly (no shell), so a multi-word agent command
-    // (`claude --model haiku`, `npx foo`) must be tokenized, not one argv element.
-    let cmd = agent_cmd();
-    let is_claude = cmd.split_whitespace().next().map(crate::roles::is_claude).unwrap_or(false);
-    extra.extend(cmd.split_whitespace().map(String::from));
-    // Permission bypass is ON BY DEFAULT for the claude CLI (Claude's flag is
-    // `--dangerously-skip-permissions`) — agents run in isolated worktrees. Opt out
-    // per-agent with `wta new --safe`, or globally with WTA_SKIP_PERMISSIONS=0.
-    if is_claude && std::env::var("WTA_SKIP_PERMISSIONS").map(|v| v != "0").unwrap_or(true) {
-        extra.push("--dangerously-skip-permissions".to_string());
-    }
-    extra.extend_from_slice(tail);
+    // (`claude --model haiku`, `npx foo`) is kept tokenized, not one argv element.
+    extra.extend(launch.argv(tail));
     ("env".to_string(), extra)
 }
 
@@ -421,11 +469,10 @@ pub fn instructions_hint() -> Option<String> {
 /// the CLI (`wta new`/`fanout`/`review`), where the dash isn't watching to dismiss
 /// the dialog, don't get stuck on the trust prompt. Claude-only, gated by
 /// `WTA_AUTO_TRUST`, best-effort, preserves every existing key.
-fn preseed_claude_trust(wt: &Path) {
+fn preseed_claude_trust(wt: &Path, is_claude: bool) {
     if std::env::var("WTA_AUTO_TRUST").map(|v| v == "0").unwrap_or(false) {
         return;
     }
-    let is_claude = agent_cmd().split_whitespace().next().map(crate::roles::is_claude).unwrap_or(false);
     if !is_claude {
         return; // only meaningful for the claude CLI
     }
@@ -484,12 +531,38 @@ fn preseed_claude_trust(wt: &Path) {
 }
 
 pub fn new(task: &str, agent_args: &[String]) -> Result<()> {
-    new_impl(task, agent_args, None, None)
+    new_impl(task, agent_args, None, None, None)
 }
 
 /// Like `new`, but base the agent's branch on an existing branch.
 pub fn new_with_base(task: &str, agent_args: &[String], base: &str) -> Result<()> {
-    new_impl(task, agent_args, Some(base), None)
+    new_impl(task, agent_args, Some(base), None, None)
+}
+
+/// Like `new`, but for an agent that replaces `prev` (the dash's recreate): it keeps
+/// prev's launch (engine/model/`--safe`), account, tags, pin and parent instead of
+/// taking them from the env. Read `prev` BEFORE `rm`, which deletes the state file.
+/// It changes no env, so the long-lived, multi-threaded dash can call it.
+pub fn new_like(task: &str, base: Option<&str>, prev: Option<&status::AgentState>) -> Result<()> {
+    new_impl(task, &[], base, None, prev)
+}
+
+/// The launch for a new agent: a recreate keeps the old agent's (old state without
+/// one → env); a fresh agent takes the env's.
+fn launch_for(prev: Option<&status::AgentState>) -> Launch {
+    if prev.is_some() {
+        Launch::for_agent(prev)
+    } else {
+        Launch::from_env()
+    }
+}
+
+/// The settings a recreated agent takes over from the one it replaces.
+fn carry_over(prev: &status::AgentState, s: &mut status::AgentState) {
+    s.account = prev.account.clone().filter(|a| !a.is_empty() && a != "default");
+    s.tags = prev.tags.clone();
+    s.pinned = prev.pinned;
+    s.parent = prev.parent.clone();
 }
 
 /// Resolve `role` (its engine `cmd` + `--model`/`--effort`) and set `WTA_AGENT_CMD` so
@@ -558,7 +631,13 @@ fn write_fleet_digest(root: &Path, wt: &Path, task: &str) -> Option<String> {
     Some("CLAUDE.local.md".to_string())
 }
 
-fn new_impl(task: &str, agent_args: &[String], base: Option<&str>, seed: Option<&str>) -> Result<()> {
+fn new_impl(
+    task: &str,
+    agent_args: &[String],
+    base: Option<&str>,
+    seed: Option<&str>,
+    prev: Option<&status::AgentState>,
+) -> Result<()> {
     validate_task(task)?;
     let repo = repo_id()?;
     let idx = assign_slot(&repo); // pick the slot before creating, so setup.sh sees it
@@ -595,19 +674,31 @@ fn new_impl(task: &str, agent_args: &[String], base: Option<&str>, seed: Option<
     let _ = status::record_base(&repo, task, &resolved_base);
     // persist the agent CLI basename so the dashboard can screen-manifest-detect the
     // status of non-Claude agents (which don't report state via hooks)
-    if let Some(eng) = agent_cmd().split_whitespace().next() {
-        let _ = status::record_engine(&repo, task, eng);
+    let launch = launch_for(prev);
+    if !launch.prog().is_empty() {
+        let _ = status::record_engine(&repo, task, launch.prog());
     }
-    // `wta new --account <name>`: the pane gets that account's CLAUDE_CONFIG_DIR
-    if let Ok(acct) = std::env::var("WTA_ACCOUNT") {
+    // persist the resolved command + `--safe`, so a resume relaunches the same
+    // engine/model/effort/permissions, not the global default. `agent_args` (after
+    // `--`) are NOT saved: they mix flags with the first prompt, so they apply to the
+    // first launch only — use --role/--model/WTA_AGENT_CMD for a flag that persists.
+    let _ = status::update(&repo, task, |s| {
+        s.agent_cmd = Some(launch.cmd.clone());
+        s.skip_permissions = Some(launch.skip_perms);
+    });
+    // `wta new --account <name>`: the pane gets that account's CLAUDE_CONFIG_DIR.
+    // A recreate keeps the old agent's account (and tags/pin/parent) instead.
+    if let Some(p) = prev {
+        let _ = status::update(&repo, task, |s| carry_over(p, s));
+    } else if let Ok(acct) = std::env::var("WTA_ACCOUNT") {
         if !acct.is_empty() && acct != "default" {
             let _ = status::update(&repo, task, |s| s.account = Some(acct.clone()));
         }
     }
-    preseed_claude_trust(&wt); // avoid the folder-trust dialog on this fresh worktree
+    preseed_claude_trust(&wt, launch.is_claude()); // avoid the folder-trust dialog on this fresh worktree
     let wt_str = wt.to_string_lossy().into_owned();
     let session = tmux::session_name(&repo, task);
-    let (prog, extra) = agent_argv(&repo, task, idx, agent_args);
+    let (prog, extra) = agent_argv(&repo, task, idx, &launch, agent_args);
     tmux::new_session(&session, &wt, &prog, &extra)?;
     tmux::set_label(&session, &repo_name(&root), task);
     let _ = status::record(&repo, task, "running", &wt_str);
@@ -688,8 +779,31 @@ fn decisions_prompt(base: &str, transcripts: &[PathBuf]) -> String {
     )
 }
 
-pub fn review(builder: &str, by: Option<&str>, model: Option<&str>, effort: Option<&str>, decisions: bool) -> Result<()> {
-    let root = repo_root()?;
+/// Why an existing reviewer agent must not be silently replaced: its session is live, or
+/// its worktree/branch holds work that would be lost. `None` = absent or safe to clear.
+fn reviewer_busy(root: &Path, repo: &str, reviewer: &str) -> Option<String> {
+    if tmux::has_session(&tmux::session_name(repo, reviewer)) {
+        return Some("is still running".to_string());
+    }
+    let wt = worktrees_dir(root).join(reviewer);
+    if wt.exists() {
+        return unsaved_work(root, &wt, &agent_branch(root, reviewer)).map(|w| format!("has {w}"));
+    }
+    None
+}
+
+pub fn review(
+    spec: &str,
+    by: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    decisions: bool,
+    replace: bool,
+) -> Result<()> {
+    let Located { root, task: builder, wt: builder_wt, .. } = locate_or_branch(spec)?;
+    let builder: &str = &builder;
+    // The reviewer is a new worktree, created from the cwd's repo — use the builder's.
+    enter_repo(&root)?;
     let builder_branch = agent_branch(&root, builder);
     let exists = run_git(
         &["show-ref", "--verify", "--quiet", &format!("refs/heads/{builder_branch}")],
@@ -701,16 +815,16 @@ pub fn review(builder: &str, by: Option<&str>, model: Option<&str>, effort: Opti
     }
     let base = base_branch(&root);
     let reviewer = format!("review-{builder}");
-    let _ = rm(&reviewer, true); // clear any prior review so re-review is clean
+    if !replace {
+        if let Some(why) = reviewer_busy(&root, &repo_id_of(&root), &reviewer) {
+            bail!("'{reviewer}' already exists and {why} — finish or `wta rm` it, or rerun with `wta review {builder} --replace` to discard it");
+        }
+    }
+    let _ = rm_in(&repo_id_of(&root), &root, &reviewer, true); // clear any prior review so re-review is clean
 
     let prompt = if decisions {
-        // The builder's own dir: an adopted agent lives where it was adopted from.
-        let repo = repo_id_of(&root);
-        let wt = match status::read_state(&repo, builder) {
-            Some(st) if st.adopted && !st.cwd.is_empty() => PathBuf::from(st.cwd),
-            _ => worktrees_dir(&root).join(builder),
-        };
-        decisions_prompt(&base, &crate::cost::transcripts_for(&wt))
+        // The builder's own dir (`locate` already took an adopted agent's cwd from its state).
+        decisions_prompt(&base, &crate::cost::transcripts_for(&builder_wt))
     } else {
         format!(
             "You are an INDEPENDENT code reviewer. Another agent wrote the changes on \
@@ -776,16 +890,6 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
-/// Resolve the repo id, preferring the `WTA_REPO` env (set in each agent's pane)
-/// so a `wta send`/`wta board` invoked BY an agent inside its worktree resolves the
-/// MAIN repo, not the worktree (which `repo_root()` would return).
-fn resolve_repo() -> Result<String> {
-    match std::env::var("WTA_REPO") {
-        Ok(r) if !r.is_empty() => Ok(r),
-        _ => repo_id(),
-    }
-}
-
 /// The MAIN repo root, resolved from anywhere (incl. a linked worktree) via
 /// `--git-common-dir` — so `wta board` works whether you or an agent runs it.
 /// The MAIN repo root for a directory anywhere inside a repo or one of its worktrees
@@ -833,12 +937,25 @@ pub fn board(entry: Option<&str>) -> Result<()> {
 /// reaches a running agent mid-session. Agents can call `wta send` themselves
 /// (their pane has the wta binary + WTA_* env). REFUSES if the target is at a
 /// dialog (so the message can't silently answer a permission/trust prompt) or busy.
-pub fn send(task: &str, message: &str, json: bool) -> Result<()> {
+pub fn send(spec: &str, message: &str, json: bool) -> Result<()> {
     let msg = message.trim();
     if msg.is_empty() {
         bail!("nothing to send");
     }
-    let repo = resolve_repo()?;
+    // An agent's own pane names its repo (WTA_REPO): a peer there wins. Else find the
+    // agent from any directory.
+    let peer = std::env::var("WTA_REPO").ok().filter(|r| {
+        !r.is_empty()
+            && (status::read_state(r, spec).is_some() || tmux::has_session(&tmux::session_name(r, spec)))
+    });
+    let (repo, task) = match peer {
+        Some(r) => (r, spec.to_string()),
+        None => {
+            let l = locate(spec)?;
+            (l.repo, l.task)
+        }
+    };
+    let task: &str = &task;
     let session = tmux::session_name(&repo, task);
     if !tmux::has_session(&session) {
         bail!("'{task}' isn't running (resume it first)");
@@ -874,9 +991,12 @@ pub fn send(task: &str, message: &str, json: bool) -> Result<()> {
 /// branch (so its committed work is carried over) and seed the new agent's
 /// `CLAUDE.local.md` with a factual handoff note (what `from` changed, its commits,
 /// and any uncommitted work that did NOT come along), plus the caller's prompt.
-pub fn handoff(from: &str, new: &str, agent_args: &[String]) -> Result<()> {
+pub fn handoff(spec: &str, new: &str, agent_args: &[String]) -> Result<()> {
     validate_task(new)?;
-    let root = repo_root()?;
+    let Located { root, task: from, .. } = locate_or_branch(spec)?;
+    let from: &str = &from;
+    // The new agent is created from the cwd's repo — use the one `from` lives in.
+    enter_repo(&root)?;
     let from_branch = agent_branch(&root, from);
     if run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{from_branch}")], Some(&root)).is_err() {
         bail!("no agent '{from}' here to hand off from (branch '{from_branch}' not found)");
@@ -884,7 +1004,7 @@ pub fn handoff(from: &str, new: &str, agent_args: &[String]) -> Result<()> {
     let prompt = agent_args.join(" ");
     let note = handoff_note(&root, from, &from_branch, prompt.trim());
     // Pass the prompt as the new agent's initial instruction too, so it starts working.
-    new_impl(new, agent_args, Some(&from_branch), Some(&note))?;
+    new_impl(new, agent_args, Some(&from_branch), Some(&note), None)?;
     let _ = status::update(&repo_id_of(&root), new, |s| s.parent = Some(from.to_string()));
     // Carry the checkable spec forward — the durable context (goal + acceptance criteria
     // + plan) that a freeform note can't hold. Git-excluded in the new worktree too.
@@ -1423,12 +1543,12 @@ pub fn task_cmd(task: Option<&str>, new: bool, json: bool) -> Result<()> {
 /// guards stop a loop that would otherwise bill forever: `max` attempts, a wall-clock
 /// `timeout_secs` budget (0 = off), and a no-progress detector (`no_progress` = stop if
 /// the agent leaves its diff unchanged that many attempts running; 0 = off).
-pub fn loop_verify(task: &str, max: u32, no_progress: u32, timeout_secs: u64, agent_args: &[String]) -> Result<()> {
+pub fn loop_verify(spec: &str, max: u32, no_progress: u32, timeout_secs: u64, agent_args: &[String]) -> Result<()> {
     if max == 0 {
         bail!("--max must be at least 1 (it's the attempt cap, not 'unlimited')");
     }
-    let root = repo_root()?;
-    let repo = repo_id_of(&root);
+    let Located { repo, root, task, .. } = locate(spec)?;
+    let task: &str = &task;
     let suite = match verify_suite_script(&root) {
         Some(s) => s,
         None => bail!("nothing to verify — add `.wta/verify.sh` (run `wta init`) or lock a check with `wta lock`"),
@@ -1693,14 +1813,6 @@ pub fn list_branches() -> Result<Vec<String>> {
 
 /// Re-spawn an agent's session in its EXISTING worktree (its session was stopped
 /// or died). Reuses the branch + all uncommitted work.
-/// The repo id an existing worktree belongs to, derived from the worktree itself
-/// (its main repo via `--git-common-dir`) rather than the process cwd — so resume
-/// always recreates the EXACT session/state the agent was created under, no matter
-/// where wta is invoked from. This is what the dashboard's global resume depends on.
-fn repo_of_worktree(wt: &Path) -> Option<String> {
-    main_root_of(wt).map(|root| repo_id_of(&root))
-}
-
 /// Re-spawn an agent's tmux session in its existing worktree under an EXPLICIT repo id
 /// — no dependence on the current directory, so the session name + WTA_REPO + state
 /// exactly match what the dashboard row already tracks (fixes resume across repos and
@@ -1709,9 +1821,60 @@ fn repo_of_worktree(wt: &Path) -> Option<String> {
 /// `fresh` drops the continue flag: a brand-new conversation in the existing worktree
 /// (branch + uncommitted work kept) — the dashboard's "start fresh" choice and
 /// `wta resume --fresh`.
+///
+/// The agent is relaunched with the command it was spawned with (saved in its state),
+/// so a `--role` codex / `--model opus` / `--safe` agent comes back the same.
 pub fn resume_session(repo: &str, task: &str, wt: &Path, fresh: bool) -> Result<()> {
-    let tail = if fresh { Vec::new() } else { resume_args() };
-    resume_session_with(repo, task, wt, &tail)
+    let st = status::read_state(repo, task);
+    let launch = Launch::for_agent(st.as_ref());
+    let tail = if fresh { Vec::new() } else { resume_tail(st.as_ref(), &launch).unwrap_or_default() };
+    resume_session_with(repo, task, wt, st, &launch, &tail)
+}
+
+fn resume_tail(st: Option<&status::AgentState>, launch: &Launch) -> Option<Vec<String>> {
+    let saved = st.is_some_and(|s| s.agent_cmd.as_ref().is_some_and(|c| !c.is_empty()));
+    resume_tail_for(&launch.cmd, saved, std::env::var("WTA_AGENT_RESUME_ARGS").ok().as_deref())
+}
+
+/// The resume flag for `cmd`. `saved` = the command came from the agent's state.
+/// An old state (no saved command) keeps the old default: `--continue` for any
+/// engine. A command that runs Claude through a wrapper (`npx
+/// @anthropic-ai/claude-code`, `env X=1 claude`) also gets `--continue`.
+fn resume_tail_for(cmd: &[String], saved: bool, override_args: Option<&str>) -> Option<Vec<String>> {
+    let wraps_claude = cmd.iter().any(|t| crate::roles::is_claude(t) || t.ends_with("claude-code"));
+    if override_args.is_none() && (!saved || wraps_claude) {
+        return Some(vec!["--continue".into()]);
+    }
+    resume_args_for(cmd.first().map(String::as_str).unwrap_or(""), override_args)
+}
+
+/// A note when resuming `task` can't continue its conversation (an engine with no
+/// known resume flag), so the caller can say it started fresh. `None` otherwise.
+pub fn resume_note(repo: &str, task: &str, fresh: bool) -> Option<String> {
+    if fresh {
+        return None;
+    }
+    let st = status::read_state(repo, task);
+    let launch = Launch::for_agent(st.as_ref());
+    if resume_tail(st.as_ref(), &launch).is_some() {
+        return None;
+    }
+    Some(format!(
+        "'{task}': no known resume flag for '{}' — started a fresh conversation (set WTA_AGENT_RESUME_ARGS to override)",
+        launch.prog()
+    ))
+}
+
+/// CLI resume: resume, then print the fresh-start note (if any) once it worked.
+/// Returns whether the conversation was continued (false = it started fresh).
+fn resume_cli(repo: &str, task: &str, wt: &Path, fresh: bool) -> Result<bool> {
+    let note = resume_note(repo, task, fresh);
+    resume_session(repo, task, wt, fresh)?;
+    let continued = !fresh && note.is_none();
+    if let Some(n) = note {
+        eprintln!("{n}");
+    }
+    Ok(continued)
 }
 
 /// A resumed session that died right after launch. Carries the pane's last output so
@@ -1746,15 +1909,18 @@ impl std::error::Error for ResumeDied {}
 /// running. `claude --continue` fails within ~1s; this only delays the SUCCESS path.
 const RESUME_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
 
-fn resume_session_with(repo: &str, task: &str, wt: &Path, tail: &[String]) -> Result<()> {
-    let st = status::read_state(repo, task);
+fn resume_session_with(
+    repo: &str,
+    task: &str,
+    wt: &Path,
+    st: Option<status::AgentState>,
+    launch: &Launch,
+    tail: &[String],
+) -> Result<()> {
     let idx = st.as_ref().map(|s| s.index).unwrap_or_else(|| assign_slot(repo));
     let wants_continue = tail.iter().any(|a| a == "--continue" || a == "-c");
-    let is_claude = agent_cmd()
-        .split_whitespace()
-        .next()
-        .map(crate::roles::is_claude)
-        .unwrap_or(false);
+    // the transcript checks below are Claude-only (other engines keep history elsewhere)
+    let is_claude = launch.is_claude();
     // Where does the conversation actually live? `claude --continue` keys on the cwd it
     // runs in. Prefer a dir that HAS a transcript: the passed worktree, else the agent's
     // recorded cwd. An adopted / main-checkout agent runs outside `.agents/`, and a
@@ -1788,9 +1954,9 @@ fn resume_session_with(repo: &str, task: &str, wt: &Path, tail: &[String]) -> Re
         .into());
     }
     let wt = wt.as_path();
-    preseed_claude_trust(wt);
+    preseed_claude_trust(wt, is_claude);
     let session = tmux::session_name(repo, task);
-    let (prog, extra) = agent_argv(repo, task, idx, tail);
+    let (prog, extra) = agent_argv(repo, task, idx, launch, tail);
     tmux::new_session(&session, wt, &prog, &extra)?;
     if let Some(root) = main_root_of(wt) {
         tmux::set_label(&session, &repo_name(&root), task);
@@ -1807,86 +1973,202 @@ fn resume_session_with(repo: &str, task: &str, wt: &Path, tail: &[String]) -> Re
     Ok(())
 }
 
-/// Resume the agent living at worktree `wt`, resolving its repo id from the worktree
-/// (falling back to the cwd repo). Used by CLI resume-by-path.
-pub fn resume_at(task: &str, wt: &Path, fresh: bool) -> Result<()> {
-    if !wt.exists() {
-        bail!("no worktree at {} to resume", wt.display());
-    }
-    let repo = repo_of_worktree(wt)
-        .or_else(|| repo_id().ok())
-        .context("cannot resolve the repo for this worktree")?;
-    resume_session(&repo, task, wt, fresh)
-}
-
-/// Resume by task name (looks up the worktree under the current repo). For an ADOPTED
-/// agent the worktree is the registered dir, not `.agents/<task>`, so use that.
+/// Resume by name, from any directory (`locate`: the current repo's agent first, else
+/// the one repo that has it; `repo/task` names the repo). An ADOPTED agent resumes in
+/// its registered dir, a normal one in its `.agents/<task>` worktree.
 /// `fresh` drops the continue flag (new conversation, same worktree).
-pub fn resume(task: &str, fresh: bool) -> Result<()> {
-    let root = repo_root()?;
-    let repo = repo_id_of(&root);
-    if let Some(st) = status::read_state(&repo, task) {
-        if st.adopted && !st.cwd.is_empty() {
-            return resume_session(&repo, task, Path::new(&st.cwd), fresh);
-        }
-    } else {
-        // The current dir's repo has no such agent — it may live in another repo (you ran
-        // `wta resume <task>` from the wrong dir). If exactly one repo has this task, use
-        // it, so resume-by-name isn't hostage to which directory you happen to be in.
-        let matches: Vec<status::AgentState> = status::read_all_states()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.task == task)
-            .collect();
-        if matches.len() == 1 {
-            let st = &matches[0];
-            let wt = if !st.cwd.is_empty() {
-                PathBuf::from(&st.cwd)
-            } else {
-                worktrees_dir(&root).join(task)
-            };
-            return resume_session(&st.repo, task, &wt, fresh);
-        } else if matches.len() > 1 {
-            let repos: Vec<String> = matches.iter().map(|s| s.repo.clone()).collect();
-            bail!("'{task}' exists in several repos ({}) — resume it from that repo's directory or via `wta dash`", repos.join(", "));
-        }
-    }
-    let wt = worktrees_dir(&root).join(task);
-    resume_at(task, &wt, fresh)
+/// Returns whether the conversation was continued (false = it started fresh).
+pub fn resume(task: &str, fresh: bool) -> Result<bool> {
+    let l = locate(task)?;
+    let wt = resume_dir(&l, status::read_state(&l.repo, &l.task).as_ref());
+    resume_cli(&l.repo, &l.task, &wt, fresh)
 }
 
-/// Find an agent by name for a CLI command: the current repo's agent if it has one,
-/// else the ONE repo that has an agent of that name. Returns `(repo id, repo root,
-/// agent dir)`. Errors when the name is unknown or ambiguous across repos.
-pub fn locate(task: &str) -> Result<(String, PathBuf, PathBuf)> {
+/// The dir to resume a located agent in: an adopted agent's registered dir, else its
+/// `.agents/<task>` worktree when that exists, else what `locate` found.
+fn resume_dir(l: &Located, st: Option<&status::AgentState>) -> PathBuf {
+    if let Some(st) = st {
+        if st.adopted && !st.cwd.is_empty() {
+            return PathBuf::from(&st.cwd);
+        }
+    }
+    let wt = worktrees_dir(&l.root).join(&l.task);
+    if wt.exists() {
+        wt
+    } else {
+        l.wt.clone()
+    }
+}
+
+/// An agent found by name for a CLI command (see `locate`).
+pub struct Located {
+    pub repo: String,
+    pub root: PathBuf,
+    pub wt: PathBuf,
+    pub task: String,
+}
+
+/// The agent `task` in this repo, if it has a state file, a worktree or a live session.
+fn located_in(repo: &str, root: &Path, task: &str) -> Option<Located> {
+    let mk = |wt: PathBuf| Located { repo: repo.to_string(), root: root.to_path_buf(), wt, task: task.to_string() };
+    if let Some(st) = status::read_state(repo, task) {
+        let wt = if !st.cwd.is_empty() { PathBuf::from(&st.cwd) } else { worktrees_dir(root).join(task) };
+        return Some(mk(wt));
+    }
+    let wt = worktrees_dir(root).join(task);
+    if wt.exists() || tmux::has_session(&tmux::session_name(repo, task)) {
+        return Some(mk(wt));
+    }
+    None
+}
+
+/// The bare task name of a `repo/task` spec (the spec itself when it has no repo part).
+pub fn task_of(spec: &str) -> &str {
+    match spec.split_once('/') {
+        Some((r, t)) if !r.is_empty() && !t.is_empty() => t,
+        _ => spec,
+    }
+}
+
+/// Find an agent by name for a CLI command, from any directory: the current repo's
+/// agent if it has one, else the ONE repo that has an agent of that name. `repo/task`
+/// picks the repo by its dir name (or repo id). Errors when the name is unknown (with
+/// a "did you mean" hint) or ambiguous across repos (listing them).
+pub fn locate(spec: &str) -> Result<Located> {
+    let (want, task) = match spec.split_once('/') {
+        Some((r, t)) if !r.is_empty() && !t.is_empty() => (Some(r), t),
+        _ => (None, spec),
+    };
     let here = repo_root().ok().map(|r| (repo_id_of(&r), r));
-    if let Some((repo, root)) = &here {
-        if let Some(st) = status::read_state(repo, task) {
-            let wt = if !st.cwd.is_empty() { PathBuf::from(&st.cwd) } else { worktrees_dir(root).join(task) };
-            return Ok((repo.clone(), root.clone(), wt));
-        }
-        let wt = worktrees_dir(root).join(task);
-        if wt.exists() {
-            return Ok((repo.clone(), root.clone(), wt));
+    if want.is_none() {
+        if let Some(l) = here.as_ref().and_then(|(repo, root)| located_in(repo, root, task)) {
+            return Ok(l);
         }
     }
-    let repos: std::collections::HashMap<String, PathBuf> = discover_repos().into_iter().collect();
-    let matches: Vec<status::AgentState> =
-        status::read_all_states().unwrap_or_default().into_iter().filter(|s| s.task == task).collect();
-    match matches.len() {
-        0 => bail!("no agent named '{task}'"),
-        1 => {
-            let st = &matches[0];
-            let root = repos
-                .get(&st.repo)
-                .cloned()
-                .or_else(|| main_root_of(Path::new(&st.cwd)))
-                .with_context(|| format!("cannot find the repo of '{task}'"))?;
-            let wt = if !st.cwd.is_empty() { PathBuf::from(&st.cwd) } else { worktrees_dir(&root).join(task) };
-            Ok((st.repo.clone(), root, wt))
+    let mut repos: Vec<(String, PathBuf)> = discover_repos();
+    if let Some((id, root)) = &here {
+        if !repos.iter().any(|(i, _)| i == id) {
+            repos.push((id.clone(), root.clone()));
         }
-        _ => bail!("'{task}' exists in several repos — run this from that repo's directory"),
     }
+    let root_of = |id: &str| repos.iter().find(|(i, _)| i == id).map(|(_, r)| r.clone());
+    let states = status::read_all_states().unwrap_or_default();
+    let mut found: Vec<Located> = Vec::new();
+    for st in states.iter().filter(|s| s.task == task) {
+        let Some(root) = root_of(&st.repo).or_else(|| main_root_of(Path::new(&st.cwd))) else { continue };
+        let wt = if !st.cwd.is_empty() { PathBuf::from(&st.cwd) } else { worktrees_dir(&root).join(task) };
+        found.push(Located { repo: st.repo.clone(), root, wt, task: task.to_string() });
+    }
+    if let Some(w) = want {
+        // `repo/task` also reaches a known repo's agent that has no state file.
+        for (id, root) in repos.iter().filter(|(i, r)| i == w || repo_name(r) == w) {
+            if !found.iter().any(|l| &l.repo == id) {
+                found.extend(located_in(id, root, task));
+            }
+        }
+        found.retain(|l| l.repo == w || repo_name(&l.root) == w);
+    }
+    // One physical repo can carry two ids (an old "phantom" id): keep one entry per
+    // root — the one with a live session, else the canonical id.
+    found.sort_by_key(|l| {
+        let live = tmux::has_session(&tmux::session_name(&l.repo, &l.task));
+        (!live, l.repo != repo_id_of(&l.root))
+    });
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|l| seen.insert(std::fs::canonicalize(&l.root).unwrap_or_else(|_| l.root.clone())));
+    match found.len() {
+        0 => {
+            let names: Vec<String> = states.into_iter().map(|s| s.task).collect();
+            match did_you_mean(task, &names) {
+                Some(s) => bail!("no such agent: {spec} — did you mean '{s}'?"),
+                None => bail!("no such agent: {spec}"),
+            }
+        }
+        1 => Ok(found.remove(0)),
+        _ => {
+            let pairs: Vec<(String, PathBuf)> = found.iter().map(|l| (l.repo.clone(), l.root.clone())).collect();
+            let list = ambiguous_labels(&pairs, task);
+            bail!("'{task}' exists in several repos: {} — name one as <repo>/{task}", list.join(", "))
+        }
+    }
+}
+
+/// `locate`, but inside a repo also accept a bare branch with no agent left (e.g. `wta rm`
+/// kept an unmerged branch). `review` and `handoff` only need the branch.
+/// A bare name the cwd repo has no agent for but DOES have a local branch for means that
+/// branch — not a same-named agent in another repo.
+fn locate_or_branch(spec: &str) -> Result<Located> {
+    if !spec.contains('/') {
+        if let Some(l) = repo_root().ok().and_then(|root| leftover_branch(&root, spec)) {
+            return Ok(l);
+        }
+    }
+    locate(spec)
+}
+
+/// The local branch of `task` in the repo at `root` when that repo has no agent of that
+/// name (a leftover branch), as a `Located`. `None` if there is an agent or no branch.
+fn leftover_branch(root: &Path, task: &str) -> Option<Located> {
+    if located_in(&repo_id_of(root), root, task).is_some() {
+        return None;
+    }
+    let branch = agent_branch(root, task);
+    run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], Some(root)).ok()?;
+    let wt = worktrees_dir(root).join(task);
+    Some(Located { repo: repo_id_of(root), root: root.to_path_buf(), wt, task: task.to_string() })
+}
+
+/// `<repo>/<task>` labels for an ambiguous name. Two repos with the same dir name get
+/// their repo id instead, so each label is a spec `locate` accepts.
+fn ambiguous_labels(found: &[(String, PathBuf)], task: &str) -> Vec<String> {
+    found
+        .iter()
+        .map(|(id, root)| {
+            let name = repo_name(root);
+            let dup = found.iter().filter(|(_, r)| repo_name(r) == name).count() > 1;
+            if dup { format!("{id}/{task}") } else { format!("{name}/{task}") }
+        })
+        .collect()
+}
+
+/// The known name closest to a mistyped `input`: a prefix match, or an edit distance
+/// of at most 2 (1 for short names). `None` when nothing is close.
+fn did_you_mean(input: &str, names: &[String]) -> Option<String> {
+    let max = if input.chars().count() <= 3 { 1 } else { 2 };
+    names
+        .iter()
+        .filter(|n| n.as_str() != input)
+        .filter_map(|n| {
+            let d = edit_distance(input, n);
+            let prefix = !input.is_empty() && (n.starts_with(input) || input.starts_with(n.as_str()));
+            (d <= max || prefix).then_some((d, n))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+        .map(|(_, n)| n.clone())
+}
+
+/// Levenshtein distance (insert/delete/substitute, each cost 1).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != *cb);
+            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Make `root` the current dir when it isn't the repo we're in, so code that resolves
+/// the repo from the cwd (e.g. creating a worktree) acts on the located agent's repo.
+fn enter_repo(root: &Path) -> Result<()> {
+    if repo_root().ok().map(|r| repo_id_of(&r)) != Some(repo_id_of(root)) {
+        std::env::set_current_dir(root).with_context(|| format!("cannot cd into {}", root.display()))?;
+    }
+    Ok(())
 }
 
 /// `wta adopt <task> [--dir <path>]` — register an EXISTING directory (where you're
@@ -2013,8 +2295,15 @@ fn sanitize_task(s: &str) -> String {
 /// Stop an agent WITHOUT destroying anything: kills the tmux session but keeps
 /// the worktree (and uncommitted work) so it can be resumed later. Contrast with
 /// `rm`, which also removes the worktree and branch.
-pub fn stop(task: &str) -> Result<()> {
-    stop_session(&repo_id()?, task)
+/// Returns the bare task name (a `repo/task` spec loses its repo part).
+pub fn stop(task: &str) -> Result<String> {
+    let l = locate(task)?;
+    // `locate` also finds an agent that only has a worktree: that one isn't running.
+    if status::read_state(&l.repo, &l.task).is_none() && !tmux::has_session(&tmux::session_name(&l.repo, &l.task)) {
+        bail!("'{}' isn't running", l.task);
+    }
+    stop_session(&l.repo, &l.task)?;
+    Ok(l.task)
 }
 
 /// Stop an agent identified by its EXACT repo id (what the dashboard row tracks), not
@@ -2022,18 +2311,22 @@ pub fn stop(task: &str) -> Result<()> {
 /// under a non-canonical ("phantom") repo id: recomputing would target a different
 /// session name and silently no-op, so the agent never actually stopped.
 pub fn stop_session(repo: &str, task: &str) -> Result<()> {
-    tmux::kill(&tmux::session_name(repo, task))?;
+    let session = tmux::session_name(repo, task);
+    let state = status::read_state(repo, task);
+    // Never invent state for a name we don't know (a typo would become a phantom row).
+    if state.is_none() && !tmux::has_session(&session) {
+        bail!("no such agent: {task}");
+    }
+    tmux::kill(&session)?;
+    let Some(st) = state else { return Ok(()) };
     // mark exited so the dashboard AND the Telegram bridge stop reporting it as
     // running (the bridge reads state without checking tmux liveness). Preserve the
     // agent's real cwd rather than assuming the standard worktree path — an adopted or
     // main-checkout agent lives elsewhere, and clobbering its cwd would break resume.
-    let cwd = status::read_state(repo, task)
-        .map(|s| s.cwd)
-        .filter(|c| !c.is_empty())
-        .unwrap_or_default();
-    let _ = status::record(repo, task, "exited", &cwd);
+    let _ = status::record(repo, task, "exited", &st.cwd);
     let _ = status::update(repo, task, |s| s.sleeping = true);
-    if let Ok(root) = repo_root() {
+    let root = main_root_of(Path::new(&st.cwd)).filter(|r| repo_id_of(r) == repo).or_else(|| repo_root().ok());
+    if let Some(root) = root {
         append_run_log(&root, task, "stop");
     }
     Ok(())
@@ -2331,22 +2624,35 @@ pub fn ls(json: bool) -> Result<()> {
 }
 
 pub fn rm(task: &str, force: bool) -> Result<()> {
-    let root = repo_root()?;
-    let repo = repo_id_of(&root);
-    rm_in(&repo, &root, task, force)
+    let l = locate(task)?;
+    rm_in(&l.repo, &l.root, &l.task, force)
 }
 
 /// `rm`, but for an EXPLICIT repo id + root (what the dashboard row tracks) rather than
 /// values recomputed from the current directory — so the session kill and state removal
 /// hit the agent you actually selected, even when it runs under a non-canonical repo id.
 pub fn rm_in(repo: &str, root: &Path, task: &str, force: bool) -> Result<()> {
+    rm_impl(repo, root, task, force, false)
+}
+
+/// Non-forced `rm` for a compare loser: refuses only on uncommitted files; an unmerged
+/// branch is KEPT (not deleted) while the session and worktree go.
+pub fn rm_keep_branch(repo: &str, root: &Path, task: &str) -> Result<()> {
+    rm_impl(repo, root, task, false, true)
+}
+
+fn rm_impl(repo: &str, root: &Path, task: &str, force: bool, keep_branch: bool) -> Result<()> {
     let repo = repo.to_string();
     let root = root.to_path_buf();
     // Only touch a worktree/branch when the agent actually lives at the standard worktree
     // path. An adopted or main-checkout agent (cwd = your own dir / the repo root) is only
     // UNTRACKED — never delete files that aren't a wta worktree.
     let wt = worktrees_dir(&root).join(task);
-    let is_wta_worktree = status::read_state(&repo, task)
+    let state = status::read_state(&repo, task);
+    if state.is_none() && !wt.exists() && !tmux::has_session(&tmux::session_name(&repo, task)) {
+        bail!("no such agent: {task}");
+    }
+    let is_wta_worktree = state
         .map(|s| !s.adopted && !s.cwd.is_empty() && Path::new(&s.cwd) == wt)
         .unwrap_or(false);
 
@@ -2360,9 +2666,45 @@ pub fn rm_in(repo: &str, root: &Path, task: &str, force: bool) -> Result<()> {
     }
 
     let branch = agent_branch(&root, task);
+    let kept = remove_worktree(&repo, &root, task, &wt, &branch, force, keep_branch)?;
+
+    // ALWAYS drop the state file so the agent leaves the dashboard even if it was
+    // only a stale entry with no worktree.
+    status::remove_state(&repo, task);
+    append_run_log(&root, task, "rm");
+    if kept {
+        println!("removed '{task}' (session and worktree; unmerged branch '{branch}' kept)");
+    } else {
+        println!("removed '{task}' (session, worktree and branch)");
+    }
+    Ok(())
+}
+
+/// The side effects of `rm` for a wta worktree: check for unsaved work (unless `force`),
+/// then kill the session, run teardown.sh, remove the worktree and delete the branch.
+/// Returns whether the branch was kept (unmerged, not forced).
+fn remove_worktree(
+    repo: &str,
+    root: &Path,
+    task: &str,
+    wt: &Path,
+    branch: &str,
+    force: bool,
+    keep_branch: bool,
+) -> Result<bool> {
     let wt_str = wt.to_string_lossy().into_owned();
 
-    let _ = tmux::kill(&tmux::session_name(&repo, task));
+    // Without --force, refuse BEFORE any side effect (session kill, teardown) when work
+    // would be lost — so a "no" to the follow-up force prompt leaves the agent running.
+    // `keep_branch` checks only the files: the unmerged branch survives the remove.
+    if !force && wt.exists() {
+        let lost = if keep_branch { dirty_files(wt) } else { unsaved_work(root, wt, branch) };
+        if let Some(what) = lost {
+            bail!("'{task}' not removed: {what} — commit/push/land it, or force to discard (`wta rm {task} --force`)");
+        }
+    }
+
+    let _ = tmux::kill(&tmux::session_name(repo, task));
 
     // Optional teardown hook (mirror of setup.sh) — run WHILE the worktree still
     // exists so agents can stop docker/dev-servers/ports before it's removed.
@@ -2370,9 +2712,9 @@ pub fn rm_in(repo: &str, root: &Path, task: &str, force: bool) -> Result<()> {
     if wt.exists() && teardown.exists() {
         let _ = Command::new("bash")
             .arg(&teardown)
-            .current_dir(&wt)
+            .current_dir(wt)
             .env("WTA_TASK", task)
-            .env("WTA_ROOT", &root)
+            .env("WTA_ROOT", root)
             .status();
     }
 
@@ -2386,21 +2728,51 @@ pub fn rm_in(repo: &str, root: &Path, task: &str, force: bool) -> Result<()> {
             args.push("--force");
         }
         args.push(&wt_str);
-        run_git(&args, Some(&root))
+        run_git(&args, Some(root))
             .with_context(|| format!("'{task}' has uncommitted changes — force to discard"))?;
     }
-    let _ = run_git(&["worktree", "prune"], Some(&root)); // clear dangling admin entries
+    let _ = run_git(&["worktree", "prune"], Some(root)); // clear dangling admin entries
 
     // best-effort branch delete (may not exist / may be unmerged)
     let flag = if force { "-D" } else { "-d" };
-    let _ = run_git(&["branch", flag, &branch], Some(&root));
+    let _ = run_git(&["branch", flag, branch], Some(root));
+    let kept = !force
+        && run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], Some(root)).is_ok();
+    Ok(kept)
+}
 
-    // ALWAYS drop the state file so the agent leaves the dashboard even if it was
-    // only a stale entry with no worktree.
-    status::remove_state(&repo, task);
-    append_run_log(&root, task, "rm");
-    println!("removed '{task}' (session, worktree and branch)");
-    Ok(())
+/// Uncommitted/untracked files in `wt`, in words. `None` = clean.
+fn dirty_files(wt: &Path) -> Option<String> {
+    match run_git(&["status", "--porcelain"], Some(wt)) {
+        Ok(s) => {
+            let n = s.lines().filter(|l| !l.trim().is_empty()).count();
+            (n > 0).then(|| format!("{n} uncommitted/untracked file(s)"))
+        }
+        Err(_) => Some("a worktree whose git status could not be read".to_string()),
+    }
+}
+
+/// What a non-forced `rm` would lose, in words: uncommitted/untracked files in `wt`, and
+/// commits on `branch` that no other local branch or remote reaches (a merged branch,
+/// even one whose recorded base was since deleted, is safe). `None` = nothing to lose.
+fn unsaved_work(root: &Path, wt: &Path, branch: &str) -> Option<String> {
+    let mut lost: Vec<String> = dirty_files(wt).into_iter().collect();
+    let has_branch = !branch.is_empty()
+        && run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], Some(root)).is_ok();
+    if has_branch {
+        let exclude = format!("--exclude={branch}"); // matched against names under refs/heads
+        let ahead = run_git(
+            &["rev-list", "--count", branch, "--not", &exclude, "--branches", "--remotes"],
+            Some(root),
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+        if ahead > 0 {
+            lost.push(format!("{ahead} commit(s) on branch '{branch}' not on any other branch or remote"));
+        }
+    }
+    (!lost.is_empty()).then(|| lost.join(" and "))
 }
 
 /// Commit any uncommitted work in the agent's worktree, push its branch, and
@@ -2428,9 +2800,9 @@ fn commit_agent_work(wt: &Path, repo: &str, task: &str) -> Result<bool> {
 /// action, without a PR. Conservative: it merges in a THROWAWAY worktree of the target
 /// so your main checkout is never touched, and aborts cleanly on a conflict or if the
 /// target is already checked out somewhere.
-pub fn land(task: &str) -> Result<String> {
-    let root = repo_root()?;
-    let repo = repo_id_of(&root);
+pub fn land(spec: &str) -> Result<String> {
+    let Located { repo, root, task, .. } = locate(spec)?;
+    let task: &str = &task;
     let wt = worktrees_dir(&root).join(task);
     if !wt.exists() {
         bail!("no worktree for '{task}'");
@@ -2483,14 +2855,14 @@ pub fn land(task: &str) -> Result<String> {
     result
 }
 
-pub fn push(task: &str, make_pr: bool) -> Result<String> {
-    let root = repo_root()?;
+pub fn push(spec: &str, make_pr: bool) -> Result<String> {
+    let Located { repo, root, task, .. } = locate(spec)?;
+    let task: &str = &task;
     let wt = worktrees_dir(&root).join(task);
     if !wt.exists() {
         bail!("no worktree for '{task}'");
     }
     let branch = agent_branch(&root, task);
-    let repo = repo_id_of(&root);
 
     // Commit the agent's work, keeping wta-injected context files (CLAUDE.local.md,
     // .env, …) out of the commit so secrets never land in the PR.
@@ -2674,8 +3046,10 @@ pub fn open(task: &str) -> Result<()> {
 }
 
 /// Attach to an agent's session in the foreground (blocks until detach).
-pub fn attach(task: &str) -> Result<()> {
-    let session = tmux::session_name(&repo_id()?, task);
+pub fn attach(spec: &str) -> Result<()> {
+    let l = locate(spec)?;
+    let task = &l.task;
+    let session = tmux::session_name(&l.repo, task);
     if !tmux::has_session(&session) {
         bail!("no running session for '{task}' — start it with `wta new {task}` or resume from `wta dash`");
     }
@@ -2822,16 +3196,91 @@ pub fn matrix(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// First line of `<bin> --version` (tries stderr too — some tools print there),
-/// or None if the binary isn't on PATH.
-fn probe_version(bin: &str) -> Option<String> {
-    let out = Command::new(bin).arg("--version").output().ok()?;
-    let text = if out.status.success() { &out.stdout } else { &out.stderr };
+/// What `<bin> --version` told doctor.
+#[derive(Debug, PartialEq)]
+enum Probe {
+    /// First non-empty output line.
+    Version(String),
+    /// The binary resolves, but printed nothing in time.
+    NoOutput,
+    /// The binary resolves, but the OS would not start it (bad interpreter, wrong format).
+    CantRun(String),
+    /// Not on PATH (or the path is missing / not executable).
+    NotFound,
+}
+
+/// `probe_version_within` with doctor's 3s budget.
+fn probe_version(bin: &str) -> Probe {
+    probe_version_within(bin, std::time::Duration::from_secs(3))
+}
+
+/// First line of `<bin> --version` (tries stderr too — some tools print there). PATH
+/// resolution is checked first, so a hang or a crash never reads as "not found". stdin
+/// is null and the probe is killed after `limit`: an engine that ignores `--version`
+/// and waits for input must not hang doctor.
+fn probe_version_within(bin: &str, limit: std::time::Duration) -> Probe {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+    if bin.is_empty() || !crate::selfpath::runnable(bin) {
+        return Probe::NotFound;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // own process group, so a timeout kills a wrapper script's children too
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // PATH resolution passed above, so a spawn error (even ENOENT from a missing
+    // `#!` interpreter) means "found but cannot run", not "not found"
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Probe::CantRun(e.to_string()),
+    };
+    // read the pipes on threads: a full pipe must not block the child, and a
+    // grandchild holding a pipe open must not block us
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        if let Some(mut p) = pipe {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = p.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+        }
+        rx
+    };
+    let out_rx = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_rx = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{}", child.id())])
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Probe::NoOutput;
+    };
+    let grace = std::time::Duration::from_millis(500);
+    let left = deadline.saturating_duration_since(Instant::now()).max(grace);
+    let stdout = out_rx.recv_timeout(left).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
+    let text = if status.success() { &stdout } else { &stderr };
     String::from_utf8_lossy(text)
         .lines()
         .next()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
+        .map(Probe::Version)
+        .unwrap_or(Probe::NoOutput)
 }
 
 /// Does a Claude settings.json wire wta's status hooks? (looks for a `wta status
@@ -2892,12 +3341,16 @@ pub fn doctor() -> Result<()> {
         None => println!("  {} tmux — NOT FOUND (required)", ok(false)),
     }
     match probe_version("git") {
-        Some(v) => println!("  {} git — {v}", ok(true)),
-        None => println!("  {} git — NOT FOUND (required)", ok(false)),
+        Probe::Version(v) => println!("  {} git — {v}", ok(true)),
+        Probe::NoOutput => println!("  {} git — found, no version output", ok(true)),
+        Probe::NotFound => println!("  {} git — NOT FOUND (required)", ok(false)),
+        Probe::CantRun(e) => println!("  {} git — found, cannot run: {e} (required)", ok(false)),
     }
     match probe_version("gh") {
-        Some(v) => println!("  {} gh — {v}  (for `push --pr`)", ok(true)),
-        None => println!("  \u{2013} gh — not found (optional; only `push --pr` needs it)"),
+        Probe::Version(v) => println!("  {} gh — {v}  (for `push --pr`)", ok(true)),
+        Probe::NoOutput => println!("  {} gh — found, no version output  (for `push --pr`)", ok(true)),
+        Probe::NotFound => println!("  \u{2013} gh — not found (optional; only `push --pr` needs it)"),
+        Probe::CantRun(e) => println!("  {} gh — found, cannot run: {e}  (for `push --pr`)", ok(false)),
     }
 
     // Agent engines, per role — the whole point: which binary/version actually runs.
@@ -2917,8 +3370,14 @@ pub fn doctor() -> Result<()> {
             crate::roles::resolve(role, None, None, None, &rev_base, root.as_deref());
         let bin = cmd.split_whitespace().next().unwrap_or("");
         match probe_version(bin) {
-            Some(v) => println!("  {} {role}: {cmd}  →  {v}", ok(true)),
-            None => println!("  {} {role}: {cmd}  →  '{bin}' NOT FOUND on PATH", ok(false)),
+            Probe::Version(v) => println!("  {} {role}: {cmd}  →  {v}", ok(true)),
+            Probe::NoOutput => {
+                println!("  {} {role}: {cmd}  →  '{bin}' found, no version output", ok(true))
+            }
+            Probe::NotFound => println!("  {} {role}: {cmd}  →  '{bin}' NOT FOUND on PATH", ok(false)),
+            Probe::CantRun(e) => {
+                println!("  {} {role}: {cmd}  →  '{bin}' found, cannot run: {e}", ok(false))
+            }
         }
     }
 
@@ -2935,6 +3394,39 @@ pub fn doctor() -> Result<()> {
     }
     if !global_hooks {
         println!("  \u{2192} run `wta install-hooks --global` to enable (other engines use screen manifests anyway)");
+    }
+    // A hook that names a deleted binary (old Homebrew Cellar path, `cargo clean`ed
+    // target/) fails with exit 127 on every turn, silently. Check each path exists.
+    let mut hook_files: Vec<(PathBuf, &str)> = Vec::new();
+    if let Some(h) = dirs::home_dir() {
+        hook_files.push((h.join(".claude/settings.json"), "wta install-hooks --global"));
+    }
+    if let Some(r) = &root {
+        hook_files.push((r.join(".claude/settings.json"), "wta install-hooks"));
+        // the guard hook: a dead path there fails open, so Bash runs unguarded
+        for w in list_managed_in(r).unwrap_or_default() {
+            hook_files.push((w.path.join(".claude/settings.local.json"), "wta install-hooks"));
+        }
+    }
+    for (_, d) in crate::account::list() {
+        hook_files.push((d.join("settings.json"), "wta install-hooks --global"));
+    }
+    for (file, fix) in &hook_files {
+        for bin in crate::selfpath::broken_hook_bins(file) {
+            // install-hooks only replaces absolute paths; a bare or relative bin is
+            // resolved by the hook's PATH / cwd, which install-hooks cannot judge
+            let abs = Path::new(&bin).is_absolute() || bin.starts_with("~/") || bin.starts_with("$HOME/");
+            let fix = if abs {
+                format!("run `{fix}`")
+            } else {
+                format!("put `{bin}` on PATH, or run `{fix}` to add an absolute-path hook and remove the old one by hand")
+            };
+            println!(
+                "  {} FAIL {}: hook runs {bin}, which is missing or not executable \u{2192} {fix}",
+                ok(false),
+                file.display()
+            );
+        }
     }
 
     // Claude Code deletes transcripts older than `cleanupPeriodDays` (default 30), and
@@ -2971,6 +3463,9 @@ pub fn doctor() -> Result<()> {
         std::env::var("WTA_AGENT_CMD").unwrap_or_else(|_| "claude (default)".into())
     );
     println!("  tmux server        = {}", tmux::server_label());
+    if let Some(note) = tmux::keys_note() {
+        println!("    note: {note}");
+    }
     println!("  WTA_WORKTREE_DIR   = {}", worktree_subdir());
     let skip = std::env::var("WTA_SKIP_PERMISSIONS").map(|v| v != "0").unwrap_or(true);
     let skip_note = if skip { "--dangerously-skip-permissions" } else { "with prompts" };
@@ -3115,7 +3610,6 @@ pub fn wait(
     use std::io::{IsTerminal, Write};
 
     let cond = WaitCond::parse(until)?;
-    let repo = repo_id()?;
     let timeout_secs = if matches!(timeout.trim(), "0" | "0s") {
         0
     } else {
@@ -3123,14 +3617,16 @@ pub fn wait(
     };
     let poll_secs = crate::cron::parse_dur(poll)?; // parse_dur rejects 0 → poll is always > 0
 
-    // Existence guard: don't hang forever on a typo. A task is "known" if it has a
-    // state file or a live session.
+    // Existence guard: don't hang forever on a typo. Each task resolves to its repo
+    // (from any directory); unknown or ambiguous names exit 3.
+    let mut targets: Vec<(String, String)> = Vec::new();
     for t in tasks {
-        let known = status::read_state(&repo, t).is_some()
-            || tmux::has_session(&tmux::session_name(&repo, t));
-        if !known {
-            eprintln!("wta wait: no such agent '{t}' in this repo");
-            std::process::exit(3);
+        match locate(t) {
+            Ok(l) => targets.push((l.repo, l.task)),
+            Err(e) => {
+                eprintln!("wta wait: {e}");
+                std::process::exit(3);
+            }
         }
     }
 
@@ -3148,7 +3644,7 @@ pub fn wait(
     loop {
         // Resolve every agent's phase ONCE per poll (each resolve does pane I/O), then
         // decide from the snapshot.
-        let phases: Vec<Phase> = tasks.iter().map(|t| agent_phase(&repo, t)).collect();
+        let phases: Vec<Phase> = targets.iter().map(|(repo, t)| agent_phase(repo, t)).collect();
 
         // Fail-closed: an agent stuck on a terminal error (auth/quota) must abort the
         // wait — never let a scripted `wait && next` proceed on a broken step.
@@ -3209,6 +3705,177 @@ pub fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_version_times_out_and_tells_missing_from_silent() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let d = std::env::temp_dir().join(format!("wta-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let script = |name: &str, body: &str| {
+            let p = d.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let script_raw = |name: &str, body: &str| {
+            let p = d.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let good = script("good", "echo 'good 1.2.3'");
+        let silent = script("silent", "exit 0");
+        // ignores --version and waits on a child that keeps the pipes open (stdin is
+        // null, so `cat` ends at once); the child's pid goes to a file so we can check
+        // the process-group kill reaps it too
+        let pidf = d.join("hang.pid");
+        let hang = script("hang", &format!("sleep 30 & echo $! > '{}'; cat; wait", pidf.display()));
+        // a `#!` interpreter that does not exist: found on PATH, but cannot run
+        let badsh = script_raw("badsh", "#!/no/such/interp\n");
+        // generous for the quick ones: a fresh script's first exec can be slow (macOS
+        // scans it) while the rest of the suite runs
+        let lim = Duration::from_secs(10);
+        assert_eq!(probe_version_within(&good, lim), Probe::Version("good 1.2.3".into()));
+        assert_eq!(probe_version_within(&silent, lim), Probe::NoOutput);
+        let t = Instant::now();
+        // 2s: long enough for the fresh script to start its child (first exec is slow)
+        assert_eq!(probe_version_within(&hang, Duration::from_secs(2)), Probe::NoOutput);
+        assert!(t.elapsed() < Duration::from_secs(6), "probe must not hang: {:?}", t.elapsed());
+        let pid = std::fs::read_to_string(&pidf).expect("hang script started its child").trim().to_string();
+        let gone = (0..50).any(|_| {
+            let alive = Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status();
+            if alive.is_ok_and(|s| s.success()) {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            } else {
+                true
+            }
+        });
+        assert!(gone, "the timed-out probe's grandchild {pid} must be killed");
+        assert!(matches!(probe_version_within(&badsh, lim), Probe::CantRun(_)));
+        assert_eq!(probe_version_within(&d.join("nope").to_string_lossy(), lim), Probe::NotFound);
+        assert_eq!(probe_version_within("wta-surely-not-on-path-xyz", lim), Probe::NotFound);
+        assert_eq!(probe_version_within("", lim), Probe::NotFound);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Removes a scratch dir on drop, so a failed assert does not leave it in temp.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A scratch repo on `main` with one commit, plus a linked worktree on branch `feat`
+    /// at the standard worktree path.
+    fn scratch_repo(tag: &str) -> (Scratch, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wta-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = Scratch(dir.clone());
+        let wt = worktrees_dir(&dir).join("feat");
+        let g = |args: &[&str]| run_git(args, Some(&dir)).unwrap();
+        g(&["init", "-q", "-b", "main"]);
+        g(&["-c", "commit.gpgsign=false", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base"]);
+        g(&["worktree", "add", "-q", "-b", "feat", &wt.to_string_lossy()]);
+        (guard, dir, wt)
+    }
+
+    fn commit_all(wt: &Path, msg: &str) {
+        let w = |args: &[&str]| run_git(args, Some(wt)).unwrap();
+        w(&["add", "-A"]);
+        w(&["-c", "commit.gpgsign=false", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", msg]);
+    }
+
+    #[test]
+    fn unsaved_work_flags_dirty_files_and_unmerged_commits() {
+        let (_g, dir, wt) = scratch_repo("unsaved");
+        // fresh branch at main, clean → nothing to lose
+        assert_eq!(unsaved_work(&dir, &wt, "feat"), None);
+        // untracked file → flagged
+        std::fs::write(wt.join("x.txt"), "x").unwrap();
+        let why = unsaved_work(&dir, &wt, "feat").unwrap();
+        assert!(why.contains("1 uncommitted"), "{why}");
+        // committed but on no other branch → flagged, names the branch
+        commit_all(&wt, "work");
+        let why = unsaved_work(&dir, &wt, "feat").unwrap();
+        assert!(why.contains("1 commit(s) on branch 'feat' not on any other branch"), "{why}");
+        assert!(!why.contains("uncommitted"), "{why}");
+        // merged into main → safe again
+        run_git(&["merge", "-q", "--ff-only", "feat"], Some(&dir)).unwrap();
+        assert_eq!(unsaved_work(&dir, &wt, "feat"), None);
+    }
+
+    #[test]
+    fn unsaved_work_safe_when_merged_and_base_deleted() {
+        // review-x is based on x; x is landed into main and deleted → review-x's
+        // commits that are in main are not "unsaved".
+        let (_g, dir, wt) = scratch_repo("basegone");
+        std::fs::write(wt.join("a.txt"), "a").unwrap();
+        commit_all(&wt, "a");
+        run_git(&["merge", "-q", "--ff-only", "feat"], Some(&dir)).unwrap();
+        run_git(&["branch", "-q", "x", "feat"], Some(&dir)).unwrap();
+        run_git(&["branch", "-q", "-D", "x"], Some(&dir)).unwrap();
+        assert_eq!(unsaved_work(&dir, &wt, "feat"), None);
+    }
+
+    #[test]
+    fn reviewer_busy_refuses_unsaved_work() {
+        let (_g, dir, wt) = scratch_repo("revbusy");
+        let repo = "wta-test-no-such-repo";
+        // absent reviewer → free to (re)create
+        assert_eq!(reviewer_busy(&dir, repo, "review-x"), None);
+        // existing but clean → old behavior (clear it)
+        assert_eq!(reviewer_busy(&dir, repo, "feat"), None);
+        std::fs::write(wt.join("notes.md"), "review notes").unwrap();
+        let why = reviewer_busy(&dir, repo, "feat").unwrap();
+        assert!(why.contains("uncommitted"), "{why}");
+        // committed reviewer work (clean worktree) is still refused
+        commit_all(&wt, "notes");
+        let why = reviewer_busy(&dir, repo, "feat").unwrap();
+        assert!(why.contains("commit(s) on branch 'feat'"), "{why}");
+    }
+
+    #[test]
+    fn remove_worktree_refuses_before_side_effects_then_force_removes() {
+        let (_g, dir, wt) = scratch_repo("rmorder");
+        let repo = "wta-test-no-such-repo";
+        // teardown.sh drops a marker OUTSIDE the worktree when it runs
+        let marker = dir.join("teardown-ran");
+        std::fs::create_dir_all(dir.join(".wta")).unwrap();
+        std::fs::write(dir.join(".wta/teardown.sh"), format!("touch '{}'\n", marker.display())).unwrap();
+        std::fs::write(wt.join("wip.txt"), "wip").unwrap();
+
+        let err = remove_worktree(repo, &dir, "feat", &wt, "feat", false, false).unwrap_err();
+        assert!(err.to_string().contains("uncommitted"), "{err}");
+        assert!(!marker.exists(), "teardown ran before the dirty check");
+        assert!(wt.join("wip.txt").exists(), "worktree touched on a refused rm");
+
+        let kept = remove_worktree(repo, &dir, "feat", &wt, "feat", true, false).unwrap();
+        assert!(!kept);
+        assert!(marker.exists(), "teardown did not run on force");
+        assert!(!wt.exists(), "worktree not removed on force");
+        assert!(run_git(&["show-ref", "--verify", "--quiet", "refs/heads/feat"], Some(&dir)).is_err());
+    }
+
+    #[test]
+    fn remove_worktree_keep_branch_keeps_unmerged_branch() {
+        let (_g, dir, wt) = scratch_repo("rmkeep");
+        let repo = "wta-test-no-such-repo";
+        std::fs::write(wt.join("a.txt"), "a").unwrap();
+        commit_all(&wt, "a");
+        // a plain non-forced rm refuses the unmerged branch
+        assert!(remove_worktree(repo, &dir, "feat", &wt, "feat", false, false).is_err());
+        assert!(wt.exists());
+        // compare's keep-branch mode removes the worktree and keeps the branch
+        let kept = remove_worktree(repo, &dir, "feat", &wt, "feat", false, true).unwrap();
+        assert!(kept);
+        assert!(!wt.exists());
+        assert!(run_git(&["show-ref", "--verify", "--quiet", "refs/heads/feat"], Some(&dir)).is_ok());
+    }
 
     #[test]
     fn dedupe_repos_prefers_live_then_fresh_then_smaller_id() {
@@ -3273,6 +3940,7 @@ mod tests {
 
     #[test]
     fn adopt_candidates_finds_then_skips_taken() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // sets HOME
         let base = std::env::temp_dir().join(format!("wta-adopt-{}", std::process::id()));
         let home = base.join("home");
         let repo = base.join("repo");
@@ -3290,6 +3958,7 @@ mod tests {
         let root = std::fs::canonicalize(&repo).unwrap();
 
         // A Claude transcript for the repo root, at the encoded-path project dir.
+        let old_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &home);
         let enc: String = root
             .to_string_lossy()
@@ -3310,7 +3979,10 @@ mod tests {
         adopt_core("mine", &root).unwrap();
         assert!(adopt_candidates(&root).is_empty(), "adopted dir should be skipped");
 
-        std::env::remove_var("HOME");
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3390,9 +4062,9 @@ mod tests {
         git(&["worktree", "add", "-q", "-b", "task1", wt.to_str().unwrap()], &dir);
 
         let main_id = repo_id_of(&dir);
-        assert_eq!(repo_of_worktree(&wt).as_deref(), Some(main_id.as_str()));
+        assert_eq!(main_root_of(&wt).map(|r| repo_id_of(&r)).as_deref(), Some(main_id.as_str()));
         // NOT the worktree's own id (the bug: deriving repo from the wrong path)
-        assert_ne!(repo_of_worktree(&wt), Some(repo_id_of(&wt)));
+        assert_ne!(main_root_of(&wt).map(|r| repo_id_of(&r)), Some(repo_id_of(&wt)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3455,9 +4127,10 @@ mod tests {
 
     #[test]
     fn agent_argv_tokenizes_multiword_command() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("WTA_AGENT_CMD", "claude --model haiku");
         std::env::remove_var("WTA_SKIP_PERMISSIONS"); // default
-        let (prog, extra) = agent_argv("repo", "task", 0, &[]);
+        let (prog, extra) = agent_argv("repo", "task", 0, &Launch::from_env(), &[]);
         assert_eq!(prog, "env");
         // the command must be split into separate argv elements, not one string
         assert!(extra.contains(&"claude".to_string()));
@@ -3468,9 +4141,351 @@ mod tests {
         assert!(extra.contains(&"--dangerously-skip-permissions".to_string()));
         // ...and OFF with WTA_SKIP_PERMISSIONS=0 (`--safe`)
         std::env::set_var("WTA_SKIP_PERMISSIONS", "0");
-        let (_, safe) = agent_argv("repo", "task", 0, &[]);
+        let (_, safe) = agent_argv("repo", "task", 0, &Launch::from_env(), &[]);
         std::env::remove_var("WTA_SKIP_PERMISSIONS");
         std::env::remove_var("WTA_AGENT_CMD");
         assert!(!safe.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    /// Serializes the tests that set WTA_AGENT_CMD / WTA_SKIP_PERMISSIONS.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn toks(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn resume_args_depend_on_engine() {
+        assert_eq!(resume_args_for("claude", None), Some(toks("--continue")));
+        assert_eq!(resume_args_for("/usr/local/bin/claude", None), Some(toks("--continue")));
+        assert_eq!(resume_args_for("codex", None), Some(toks("resume --last")));
+        assert_eq!(resume_args_for("/opt/bin/codex", None), Some(toks("resume --last")));
+        // unknown engine: no resume flag → start fresh
+        assert_eq!(resume_args_for("gemini", None), None);
+        assert_eq!(resume_args_for("", None), None);
+        // WTA_AGENT_RESUME_ARGS wins for every engine (empty = relaunch bare)
+        assert_eq!(resume_args_for("gemini", Some("--resume latest")), Some(toks("--resume latest")));
+        assert_eq!(resume_args_for("claude", Some("")), Some(vec![]));
+    }
+
+    #[test]
+    fn launch_argv_orders_cmd_bypass_tail() {
+        let l = Launch { cmd: toks("claude --model opus --effort high"), skip_perms: true };
+        assert_eq!(
+            l.argv(&toks("--continue")),
+            toks("claude --model opus --effort high --dangerously-skip-permissions --continue")
+        );
+        // --safe: no bypass
+        let l = Launch { cmd: toks("claude --model opus"), skip_perms: false };
+        assert_eq!(l.argv(&toks("--continue")), toks("claude --model opus --continue"));
+        // codex never gets the claude-only bypass flag; resume is a subcommand
+        let l = Launch { cmd: toks("codex -m o3"), skip_perms: true };
+        assert_eq!(l.argv(&resume_args_for(l.prog(), None).unwrap()), toks("codex -m o3 resume --last"));
+    }
+
+    #[test]
+    fn launch_uses_saved_command_and_safe_flag() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("WTA_AGENT_CMD"); // global default: plain claude
+        std::env::remove_var("WTA_SKIP_PERMISSIONS"); // global default: bypass on
+        let st = status::AgentState {
+            agent_cmd: Some(toks("codex -m o3")),
+            skip_permissions: Some(false),
+            ..Default::default()
+        };
+        let l = Launch::for_agent(Some(&st));
+        assert_eq!(l, Launch { cmd: toks("codex -m o3"), skip_perms: false });
+        let st = status::AgentState {
+            agent_cmd: Some(toks("claude --model opus")),
+            skip_permissions: Some(false),
+            ..Default::default()
+        };
+        // a --safe opus agent resumes as --safe opus, not the global default
+        assert_eq!(Launch::for_agent(Some(&st)).argv(&toks("--continue")), toks("claude --model opus --continue"));
+    }
+
+    #[test]
+    fn old_state_without_launch_fields_uses_env() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // an old state file (no agent_cmd / skip_permissions) still loads...
+        let st: status::AgentState =
+            serde_json::from_str(r#"{"task":"t","status":"exited","cwd":"/x","updated_unix":1,"engine":"claude"}"#).unwrap();
+        assert!(st.agent_cmd.is_none() && st.skip_permissions.is_none());
+        // ...and resumes the way it did before: the global command + env bypass
+        std::env::remove_var("WTA_AGENT_CMD");
+        std::env::remove_var("WTA_SKIP_PERMISSIONS");
+        let l = Launch::for_agent(Some(&st));
+        assert_eq!(l, Launch { cmd: toks("claude"), skip_perms: true });
+        assert_eq!(Launch::for_agent(None), l);
+    }
+
+    #[test]
+    fn resume_tail_keeps_old_default_for_legacy_and_wrapped_claude() {
+        // old state (no saved command): `--continue` for any engine, as before
+        assert_eq!(resume_tail_for(&toks("my-agent.sh"), false, None), Some(toks("--continue")));
+        assert_eq!(resume_tail_for(&toks("codex"), false, None), Some(toks("--continue")));
+        // saved commands use the per-engine table
+        assert_eq!(resume_tail_for(&toks("codex -m o3"), true, None), Some(toks("resume --last")));
+        assert_eq!(resume_tail_for(&toks("gemini"), true, None), None);
+        // Claude behind a wrapper still continues
+        assert_eq!(resume_tail_for(&toks("npx @anthropic-ai/claude-code"), true, None), Some(toks("--continue")));
+        assert_eq!(resume_tail_for(&toks("env FOO=1 claude"), true, None), Some(toks("--continue")));
+        // WTA_AGENT_RESUME_ARGS still wins
+        assert_eq!(resume_tail_for(&toks("my-agent.sh"), false, Some("-r")), Some(toks("-r")));
+        assert_eq!(resume_tail_for(&toks("gemini"), true, Some("")), Some(vec![]));
+    }
+
+    #[test]
+    fn recreate_carries_over_account_tags_pin_parent() {
+        let prev = status::AgentState {
+            account: Some("work".into()),
+            tags: vec!["api".into()],
+            pinned: true,
+            parent: Some("lead".into()),
+            sleeping: true,
+            ..Default::default()
+        };
+        let mut s = status::AgentState { task: "t".into(), ..Default::default() };
+        carry_over(&prev, &mut s);
+        assert_eq!(s.account.as_deref(), Some("work"));
+        assert_eq!(s.tags, vec!["api".to_string()]);
+        assert!(s.pinned);
+        assert_eq!(s.parent.as_deref(), Some("lead"));
+        assert!(!s.sleeping, "a recreated agent starts awake");
+        // the default account is no account
+        let prev = status::AgentState { account: Some("default".into()), ..Default::default() };
+        carry_over(&prev, &mut s);
+        assert_eq!(s.account, None);
+    }
+
+    #[test]
+    fn recreate_keeps_saved_launch_and_safe() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("WTA_AGENT_CMD", "claude");
+        std::env::remove_var("WTA_SKIP_PERMISSIONS");
+        let prev = status::AgentState {
+            agent_cmd: Some(toks("claude --model opus")),
+            skip_permissions: Some(false),
+            ..Default::default()
+        };
+        let l = launch_for(Some(&prev));
+        assert_eq!(l.cmd, toks("claude --model opus"));
+        assert!(!l.skip_perms, "a --safe agent stays safe when recreated");
+        assert!(!l.argv(&[]).contains(&"--dangerously-skip-permissions".to_string()));
+        // old state without a saved launch, and a fresh agent: the env's
+        let l = launch_for(Some(&status::AgentState::default()));
+        assert_eq!((l.cmd, l.skip_perms), (toks("claude"), true));
+        let l = launch_for(None);
+        assert_eq!((l.cmd, l.skip_perms), (toks("claude"), true));
+        std::env::remove_var("WTA_AGENT_CMD");
+    }
+
+    #[test]
+    fn env_safe_overrides_saved_bypass() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let st = status::AgentState { agent_cmd: Some(toks("claude")), skip_permissions: Some(true), ..Default::default() };
+        std::env::set_var("WTA_SKIP_PERMISSIONS", "0");
+        assert!(!Launch::for_agent(Some(&st)).skip_perms, "global opt-out makes resumes safe");
+        std::env::remove_var("WTA_SKIP_PERMISSIONS");
+        assert!(Launch::for_agent(Some(&st)).skip_perms);
+    }
+
+    #[test]
+    fn saved_launch_round_trips_through_state() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wta-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        std::env::remove_var("WTA_AGENT_CMD");
+        std::env::remove_var("WTA_SKIP_PERMISSIONS");
+        std::env::remove_var("WTA_AGENT_RESUME_ARGS");
+        let (repo, task) = ("deadbeef", "t1");
+        status::update(repo, task, |s| {
+            s.agent_cmd = Some(toks("codex -m o3"));
+            s.skip_permissions = Some(false);
+        })
+        .unwrap();
+        assert!(dir.join("state").join(repo).join("t1.json").exists());
+        // a hook write over it keeps both fields
+        status::record(repo, task, "exited", "/x").unwrap();
+        let st = status::read_state(repo, task).unwrap();
+        assert_eq!(st.agent_cmd, Some(toks("codex -m o3")));
+        assert_eq!(st.skip_permissions, Some(false));
+        let l = Launch::for_agent(Some(&st));
+        assert_eq!(l, Launch { cmd: toks("codex -m o3"), skip_perms: false });
+        assert_eq!(resume_tail(Some(&st), &l), Some(toks("resume --last")));
+        assert_eq!(resume_note(repo, task, false), None);
+        // an engine with no resume flag gets a note
+        status::update(repo, task, |s| s.agent_cmd = Some(toks("gemini"))).unwrap();
+        assert!(resume_note(repo, task, false).unwrap().contains("'gemini'"));
+        assert_eq!(resume_note(repo, task, true), None);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_dir_prefers_adopted_cwd_then_worktree() {
+        let dir = std::env::temp_dir().join(format!("wta-resdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        let l = Located { repo: "deadbeef".into(), root: root.clone(), wt: dir.join("cwd"), task: "t".into() };
+        let mut st = status::AgentState { cwd: dir.join("adopted").to_string_lossy().into(), ..Default::default() };
+        // no worktree dir: what locate found
+        assert_eq!(resume_dir(&l, None), dir.join("cwd"));
+        std::fs::create_dir_all(worktrees_dir(&root).join("t")).unwrap();
+        assert_eq!(resume_dir(&l, Some(&st)), worktrees_dir(&root).join("t"));
+        st.adopted = true;
+        assert_eq!(resume_dir(&l, Some(&st)), dir.join("adopted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_unknown_name_says_no_such_agent() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wta-resunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let old_sock = std::env::var_os("WTA_TMUX_SOCKET");
+        std::env::set_var("WTA_TMUX_SOCKET", format!("wta-test-{}", std::process::id()));
+        let e = resume("nope-wta-test-xyz", false).unwrap_err().to_string();
+        assert!(e.contains("no such agent"), "{e}");
+        match old_sock {
+            Some(v) => std::env::set_var("WTA_TMUX_SOCKET", v),
+            None => std::env::remove_var("WTA_TMUX_SOCKET"),
+        }
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_target_resolves_from_outside_any_repo() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Restore the process cwd even if an assert fails.
+        struct Cwd(PathBuf);
+        impl Drop for Cwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("wta-resout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.join("wta")));
+        let old_sock = std::env::var_os("WTA_TMUX_SOCKET");
+        std::env::set_var("WTA_TMUX_SOCKET", format!("wta-test-{}", std::process::id()));
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).output().unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let wt = worktrees_dir(&root).join("t-out");
+        std::fs::create_dir_all(&wt).unwrap();
+        let repo = repo_id_of(&root);
+        status::record(&repo, "t-out", "exited", &wt.to_string_lossy()).unwrap();
+        let guard = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&outside).unwrap();
+        assert!(repo_root().is_err(), "test cwd must be outside any git repo");
+        // the old bare-name path bailed here with "not inside a git repo"
+        let l = locate("t-out").expect("agent found from a non-repo dir");
+        assert_eq!((l.repo.as_str(), l.task.as_str()), (repo.as_str(), "t-out"));
+        assert_eq!(resume_dir(&l, status::read_state(&l.repo, &l.task).as_ref()), wt);
+        drop(guard);
+        match old_sock {
+            Some(v) => std::env::set_var("WTA_TMUX_SOCKET", v),
+            None => std::env::remove_var("WTA_TMUX_SOCKET"),
+        }
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftover_branch_only_without_an_agent_here() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wta-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.join("wta")));
+        let old_sock = std::env::var_os("WTA_TMUX_SOCKET");
+        std::env::set_var("WTA_TMUX_SOCKET", format!("wta-test-{}", std::process::id()));
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("f"), "x").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+        // no branch: nothing (cross-repo lookup takes over)
+        assert!(leftover_branch(&root, "y").is_none());
+        git(&["branch", &branch_name("y")]);
+        let l = leftover_branch(&root, "y").expect("local branch");
+        assert_eq!((l.repo.as_str(), l.task.as_str()), (repo_id_of(&root).as_str(), "y"));
+        // an agent of that name here wins over the bare branch
+        status::record(&repo_id_of(&root), "y", "exited", &root.to_string_lossy()).unwrap();
+        assert!(leftover_branch(&root, "y").is_none());
+        match old_sock {
+            Some(v) => std::env::set_var("WTA_TMUX_SOCKET", v),
+            None => std::env::remove_var("WTA_TMUX_SOCKET"),
+        }
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_distance_counts_single_edits() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("auth", "auth"), 0);
+        assert_eq!(edit_distance("auth", "atuh"), 2);
+        assert_eq!(edit_distance("auth", "aut"), 1);
+        assert_eq!(edit_distance("auth", "oauth"), 1);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn unknown_names_never_create_state() {
+        let dir = std::env::temp_dir().join(format!("wta-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let repo = "deadbeef";
+        let task = "nope-wta-test";
+        let e = stop_session(repo, task).unwrap_err().to_string();
+        assert!(e.contains("no such agent"), "{e}");
+        let e = rm_in(repo, &dir.join("repo"), task, false).unwrap_err().to_string();
+        assert!(e.contains("no such agent"), "{e}");
+        assert!(!dir.join("state").join(repo).join(format!("{task}.json")).exists());
+        let e = locate("nope-wta-test-xyz").err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("no such agent"), "{e}");
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_labels_use_repo_id_for_same_dir_names() {
+        let found = vec![
+            ("aaaa".to_string(), PathBuf::from("/w/api")),
+            ("bbbb".to_string(), PathBuf::from("/o/api")),
+            ("cccc".to_string(), PathBuf::from("/o/web")),
+        ];
+        assert_eq!(ambiguous_labels(&found, "x"), vec!["aaaa/x", "bbbb/x", "web/x"]);
+        assert_eq!(task_of("api/x"), "x");
+        assert_eq!(task_of("x"), "x");
+    }
+
+    #[test]
+    fn did_you_mean_suggests_close_names_only() {
+        let names: Vec<String> = ["auth-fix", "billing", "api", "docs"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(did_you_mean("auth-fx", &names).as_deref(), Some("auth-fix"));
+        assert_eq!(did_you_mean("biling", &names).as_deref(), Some("billing"));
+        assert_eq!(did_you_mean("auth", &names).as_deref(), Some("auth-fix")); // prefix
+        assert_eq!(did_you_mean("apj", &names).as_deref(), Some("api"));
+        assert_eq!(did_you_mean("zzz", &names), None);
+        assert_eq!(did_you_mean("totally-other", &names), None);
+        assert_eq!(did_you_mean("x", &[]), None);
     }
 }
