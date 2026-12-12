@@ -54,7 +54,7 @@ pub(crate) fn keys_note() -> Option<&'static str> {
 fn keys_note_for(dedicated: bool) -> Option<&'static str> {
     (!dedicated).then_some(
         "in-session keys (PgUp, Alt-[ ] o y s, Ctrl-q) are bound only on the \
-         dedicated wta server; drop `--server default` to get them",
+         dedicated wta server; drop `--server default` / unset WTA_TMUX_SOCKET to get them",
     )
 }
 

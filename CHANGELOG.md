@@ -6,7 +6,8 @@ All notable changes to **wta** are documented here. The format is based on
 
 ## Unreleased
 
-- **Fixed:** `WTA_HINT_BAR=0` / `hint_bar off` no longer drops the in-session keys
+### Fixed
+- **`WTA_HINT_BAR=0` / `hint_bar off` no longer drops** the in-session keys
   (PgUp, Alt-[ ] o y s); it hides only the bar. `wta doctor` notes that these keys
   exist only on the dedicated server.
 
