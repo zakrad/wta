@@ -704,8 +704,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                             refresh(app);
                             load_detail(app);
                         }
-                        // worktree has uncommitted work → ask before discarding it,
-                        // and warn if committed-but-unpushed work would go too
+                        // uncommitted work or an unmerged branch → rm_in refused before
+                        // killing anything; ask before discarding it, and warn if
+                        // committed-but-unpushed work would go too
                         Err(_) => {
                             let unpushed = app
                                 .rows
@@ -3766,7 +3767,7 @@ fn render_modal(f: &mut Frame, app: &App) {
         Modal::ForceKill { task, unpushed } => {
             let area = centered(64, if *unpushed > 0 { 6 } else { 5 }, f.area());
             f.render_widget(Clear, area);
-            let mut body = vec![Line::raw(format!("'{task}' has uncommitted changes."))];
+            let mut body = vec![Line::raw(format!("'{task}' has uncommitted changes or unmerged commits."))];
             if *unpushed > 0 {
                 let s = if *unpushed == 1 { "" } else { "s" };
                 body.push(Line::styled(
@@ -4380,7 +4381,7 @@ fn render_compare(f: &mut Frame, app: &App, repo: &str, group: &str, sel: usize,
             Span::styled("y", Style::default().fg(RED)),
             Span::raw(" / "),
             Span::styled("n", Style::default().fg(GREEN)),
-            Span::styled("  (agents with uncommitted work are kept)", dim),
+            Span::styled("  (agents with unsaved work are kept)", dim),
         ]));
     } else {
         lines.push(Line::styled(

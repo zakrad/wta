@@ -4,6 +4,14 @@ All notable changes to **wta** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- **Safe remove** — `wta rm` (and dashboard `D`) without force now refuses an agent
+  with uncommitted files or unmerged, unpushed commits BEFORE it kills the session or
+  runs `teardown.sh`, so answering `n` to the force prompt leaves the agent running.
+- **`wta review --replace`** — `wta review` no longer discards an existing
+  `review-<builder>` that is running or has uncommitted work unless you pass `--replace`.
+
 ## [0.4.4] — 2026-11-16
 
 ### Added
