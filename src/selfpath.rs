@@ -97,9 +97,26 @@ pub fn any_hook_bin(cmd: &str) -> Option<&str> {
     hook_bin(cmd, &format!("status {state}")).filter(|_| head.ends_with(" status"))
 }
 
+/// A wta hook (`<bin> status <x>` / `<bin> guard-check`) whose bin is an absolute path
+/// (after `~/` / `$HOME/` expansion) that is missing or not executable: it fails on
+/// every event and makes doctor fail. A bare name depends on the PATH the hook runs
+/// with, and a relative path on the hook's cwd (the project dir, not ours), so neither
+/// is judged here.
+fn dead_hook(cmd: &str) -> bool {
+    any_hook_bin(cmd).is_some_and(|b| {
+        expand_home(b, dirs::home_dir().as_deref()).is_absolute() && !runnable(b)
+    })
+}
+
 /// Put `cmd` (= `<bin> <sub>`) into one hook event's group list. A wta entry with the
 /// same `sub` but another bin (stale path) is rewritten in place; extra copies are
-/// dropped. When none exists, `new_group` is appended.
+/// dropped. Other wta hooks in the event whose bin is gone (e.g. an old
+/// `/old/wta status needs-input`) are dropped too; non-wta hooks and wta hooks whose
+/// bin still runs are kept. When none exists, `new_group` is appended.
+///
+/// Limits: only the event being written is cleaned, and only absolute bins are judged
+/// (see `dead_hook`), so a bare `wta` that is not on PATH or a dead hook in another
+/// event stays (doctor still reports it).
 pub fn upsert_hook(list: &mut Vec<serde_json::Value>, cmd: &str, sub: &str, new_group: serde_json::Value) {
     let mut placed = false;
     let mut emptied = vec![false; list.len()];
@@ -108,12 +125,10 @@ pub fn upsert_hook(list: &mut Vec<serde_json::Value>, cmd: &str, sub: &str, new_
         let before = hs.len();
         hs.retain_mut(|h| {
             // exact match too, so a binary not named `wta` (e.g. `wta-dev`) stays idempotent
-            let ours = h
-                .get("command")
-                .and_then(|c| c.as_str())
-                .is_some_and(|c| c == cmd || hook_bin(c, sub).is_some());
+            let c = h.get("command").and_then(|c| c.as_str());
+            let ours = c.is_some_and(|c| c == cmd || hook_bin(c, sub).is_some());
             if !ours {
-                return true;
+                return !c.is_some_and(dead_hook);
             }
             if placed {
                 return false;
@@ -246,6 +261,46 @@ mod tests {
         std::fs::write(&s, serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(broken_hook_bins(&s), vec![gone.to_string_lossy().into_owned()]);
         assert!(broken_hook_bins(&d.join("missing.json")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn upsert_drops_dead_wta_hooks_with_other_subs() {
+        let d = tmp("dead");
+        let live = d.join("live/wta");
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        make_exec(&live);
+        let noexec = d.join("noexec/wta");
+        std::fs::create_dir_all(noexec.parent().unwrap()).unwrap();
+        std::fs::write(&noexec, "#!/bin/sh\n").unwrap(); // exists, but mode 0644
+        let gone = d.join("gone/wta");
+        let live_other = format!("{} status stop", live.display());
+        let mut list = vec![
+            json!({"matcher": "x", "hooks": [
+                {"type": "command", "command": "echo keep"},
+                {"type": "command", "command": format!("{} status needs-input", gone.display())},
+                {"type": "command", "command": live_other.clone()},
+            ]}),
+            json!({"hooks": [{"type": "command", "command": format!("{} status stop", gone.display())}]}),
+            json!({"hooks": [{"type": "command", "command": format!("{} guard-check", noexec.display())}]}),
+            json!({"hooks": [{"type": "command", "command": "wta status other"}]}), // bare name: not judged
+            // relative: runs from the project dir, not ours → not judged
+            json!({"hooks": [{"type": "command", "command": "./no/such/bin/wta status stop"}]}),
+        ];
+        let cmd = format!("{} status waiting", live.display());
+        let group = json!({"hooks": [{"type": "command", "command": cmd.clone()}]});
+        upsert_hook(&mut list, &cmd, "status waiting", group.clone());
+        assert_eq!(list.len(), 4, "groups left empty by dead hooks are dropped: {list:?}");
+        assert_eq!(list[0]["matcher"], "x");
+        let first: Vec<&str> =
+            list[0]["hooks"].as_array().unwrap().iter().map(|h| h["command"].as_str().unwrap()).collect();
+        assert_eq!(first, vec!["echo keep", live_other.as_str()]);
+        assert_eq!(list[1]["hooks"][0]["command"], "wta status other");
+        assert_eq!(list[2]["hooks"][0]["command"], "./no/such/bin/wta status stop");
+        assert_eq!(list[3]["hooks"][0]["command"], cmd.as_str());
+        // idempotent
+        upsert_hook(&mut list, &cmd, "status waiting", group);
+        assert_eq!(list.len(), 4);
         let _ = std::fs::remove_dir_all(&d);
     }
 
