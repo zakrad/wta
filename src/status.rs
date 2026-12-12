@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Metadata sidecar for an agent — the `dash` reads these for the (optional)
@@ -433,11 +433,29 @@ pub fn read_all_states() -> Result<Vec<AgentState>> {
     for entry in entries.flatten() {
         if entry.path().is_dir() {
             if let Some(repo) = entry.file_name().to_str() {
-                out.extend(read_states(repo)?);
+                let states = read_states(repo)?;
+                if states.is_empty() {
+                    prune_phantom_repo_dir(&entry.path());
+                }
+                out.extend(states);
             }
         }
     }
     Ok(out)
+}
+
+/// Remove an empty per-repo state dir left by older versions (they made one on every
+/// lookup, even from outside a repo). `remove_dir` fails on a non-empty dir, and a dir
+/// changed in the last hour is kept, so a writer that just made it is not raced.
+fn prune_phantom_repo_dir(dir: &Path) {
+    let old = std::fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+    if old {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 // ---- per-client "last agent" for Alt-o (the switch toggle) ----
@@ -740,6 +758,36 @@ mod tests {
         assert_eq!(read_comments("r3", "t"), vec!["n".to_string()]);
         write_order("r4", &HashMap::from([("t".to_string(), 1)])).unwrap();
         assert_eq!(read_order("r4").get("t"), Some(&1));
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_all_states_prunes_old_empty_repo_dirs() {
+        let dir = std::env::temp_dir().join(format!("wta-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let root = state_root().unwrap();
+        let age = |p: &Path| {
+            let t = SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+            std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        };
+        let old_empty = root.join("old-ghost");
+        let new_empty = root.join("new-ghost");
+        let old_other = root.join("old-other");
+        std::fs::create_dir_all(&old_empty).unwrap();
+        std::fs::create_dir_all(&new_empty).unwrap();
+        std::fs::create_dir_all(old_other.join("comments")).unwrap(); // not empty: kept
+        age(&old_empty);
+        age(&old_other);
+        record("live", "t", "running", "/x").unwrap();
+        age(&repo_dir("live").unwrap());
+        let all = read_all_states().unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(!old_empty.exists(), "an old empty repo dir is pruned");
+        assert!(new_empty.exists(), "a fresh dir may be a writer's: kept");
+        assert!(old_other.exists(), "a non-empty dir is kept");
+        assert!(repo_dir("live").unwrap().exists());
         TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }

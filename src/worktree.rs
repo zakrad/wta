@@ -3192,8 +3192,10 @@ pub fn matrix(json: bool) -> Result<()> {
 enum Probe {
     /// First non-empty output line.
     Version(String),
-    /// The binary resolves, but printed nothing in time (or failed to start).
+    /// The binary resolves, but printed nothing in time.
     NoOutput,
+    /// The binary resolves, but the OS would not start it (bad interpreter, wrong format).
+    CantRun(String),
     /// Not on PATH (or the path is missing / not executable).
     NotFound,
 }
@@ -3218,10 +3220,11 @@ fn probe_version_within(bin: &str, limit: std::time::Duration) -> Probe {
     cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // own process group, so a timeout kills a wrapper script's children too
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // PATH resolution passed above, so a spawn error (even ENOENT from a missing
+    // `#!` interpreter) means "found but cannot run", not "not found"
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Probe::NotFound,
-        Err(_) => return Probe::NoOutput,
+        Err(e) => return Probe::CantRun(e.to_string()),
     };
     // read the pipes on threads: a full pipe must not block the child, and a
     // grandchild holding a pipe open must not block us
@@ -3332,11 +3335,13 @@ pub fn doctor() -> Result<()> {
         Probe::Version(v) => println!("  {} git — {v}", ok(true)),
         Probe::NoOutput => println!("  {} git — found, no version output", ok(true)),
         Probe::NotFound => println!("  {} git — NOT FOUND (required)", ok(false)),
+        Probe::CantRun(e) => println!("  {} git — found, cannot run: {e} (required)", ok(false)),
     }
     match probe_version("gh") {
         Probe::Version(v) => println!("  {} gh — {v}  (for `push --pr`)", ok(true)),
         Probe::NoOutput => println!("  {} gh — found, no version output  (for `push --pr`)", ok(true)),
         Probe::NotFound => println!("  \u{2013} gh — not found (optional; only `push --pr` needs it)"),
+        Probe::CantRun(e) => println!("  {} gh — found, cannot run: {e}  (for `push --pr`)", ok(false)),
     }
 
     // Agent engines, per role — the whole point: which binary/version actually runs.
@@ -3361,6 +3366,9 @@ pub fn doctor() -> Result<()> {
                 println!("  {} {role}: {cmd}  →  '{bin}' found, no version output", ok(true))
             }
             Probe::NotFound => println!("  {} {role}: {cmd}  →  '{bin}' NOT FOUND on PATH", ok(false)),
+            Probe::CantRun(e) => {
+                println!("  {} {role}: {cmd}  →  '{bin}' found, cannot run: {e}", ok(false))
+            }
         }
     }
 
@@ -3396,8 +3404,16 @@ pub fn doctor() -> Result<()> {
     }
     for (file, fix) in &hook_files {
         for bin in crate::selfpath::broken_hook_bins(file) {
+            // install-hooks only replaces absolute paths; a bare or relative bin is
+            // resolved by the hook's PATH / cwd, which install-hooks cannot judge
+            let abs = Path::new(&bin).is_absolute() || bin.starts_with("~/") || bin.starts_with("$HOME/");
+            let fix = if abs {
+                format!("run `{fix}`")
+            } else {
+                format!("put `{bin}` on PATH, or run `{fix}` to add an absolute-path hook and remove the old one by hand")
+            };
             println!(
-                "  {} FAIL {}: hook runs {bin}, which is missing or not executable \u{2192} run `{fix}`",
+                "  {} FAIL {}: hook runs {bin}, which is missing or not executable \u{2192} {fix}",
                 ok(false),
                 file.display()
             );
@@ -3694,18 +3710,42 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p.to_string_lossy().into_owned()
         };
+        let script_raw = |name: &str, body: &str| {
+            let p = d.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
         let good = script("good", "echo 'good 1.2.3'");
         let silent = script("silent", "exit 0");
-        // ignores --version and waits on stdin, with a child that keeps the pipes open
-        let hang = script("hang", "sleep 30 & cat; wait");
+        // ignores --version and waits on a child that keeps the pipes open (stdin is
+        // null, so `cat` ends at once); the child's pid goes to a file so we can check
+        // the process-group kill reaps it too
+        let pidf = d.join("hang.pid");
+        let hang = script("hang", &format!("sleep 30 & echo $! > '{}'; cat; wait", pidf.display()));
+        // a `#!` interpreter that does not exist: found on PATH, but cannot run
+        let badsh = script_raw("badsh", "#!/no/such/interp\n");
         // generous for the quick ones: a fresh script's first exec can be slow (macOS
         // scans it) while the rest of the suite runs
         let lim = Duration::from_secs(10);
         assert_eq!(probe_version_within(&good, lim), Probe::Version("good 1.2.3".into()));
         assert_eq!(probe_version_within(&silent, lim), Probe::NoOutput);
         let t = Instant::now();
-        assert_eq!(probe_version_within(&hang, Duration::from_millis(500)), Probe::NoOutput);
-        assert!(t.elapsed() < Duration::from_secs(5), "probe must not hang: {:?}", t.elapsed());
+        // 2s: long enough for the fresh script to start its child (first exec is slow)
+        assert_eq!(probe_version_within(&hang, Duration::from_secs(2)), Probe::NoOutput);
+        assert!(t.elapsed() < Duration::from_secs(6), "probe must not hang: {:?}", t.elapsed());
+        let pid = std::fs::read_to_string(&pidf).expect("hang script started its child").trim().to_string();
+        let gone = (0..50).any(|_| {
+            let alive = Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status();
+            if alive.is_ok_and(|s| s.success()) {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            } else {
+                true
+            }
+        });
+        assert!(gone, "the timed-out probe's grandchild {pid} must be killed");
+        assert!(matches!(probe_version_within(&badsh, lim), Probe::CantRun(_)));
         assert_eq!(probe_version_within(&d.join("nope").to_string_lossy(), lim), Probe::NotFound);
         assert_eq!(probe_version_within("wta-surely-not-on-path-xyz", lim), Probe::NotFound);
         assert_eq!(probe_version_within("", lim), Probe::NotFound);
