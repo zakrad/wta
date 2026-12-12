@@ -531,12 +531,28 @@ fn preseed_claude_trust(wt: &Path, is_claude: bool) {
 }
 
 pub fn new(task: &str, agent_args: &[String]) -> Result<()> {
-    new_impl(task, agent_args, None, None)
+    new_impl(task, agent_args, None, None, None)
 }
 
 /// Like `new`, but base the agent's branch on an existing branch.
 pub fn new_with_base(task: &str, agent_args: &[String], base: &str) -> Result<()> {
-    new_impl(task, agent_args, Some(base), None)
+    new_impl(task, agent_args, Some(base), None, None)
+}
+
+/// Like `new`, but for an agent that replaces `prev` (the dash's recreate): it keeps
+/// prev's launch (engine/model/`--safe`), account, tags, pin and parent instead of
+/// taking them from the env. Read `prev` BEFORE `rm`, which deletes the state file.
+/// It changes no env, so the long-lived, multi-threaded dash can call it.
+pub fn new_like(task: &str, base: Option<&str>, prev: Option<&status::AgentState>) -> Result<()> {
+    new_impl(task, &[], base, None, prev)
+}
+
+/// The settings a recreated agent takes over from the one it replaces.
+fn carry_over(prev: &status::AgentState, s: &mut status::AgentState) {
+    s.account = prev.account.clone().filter(|a| !a.is_empty() && a != "default");
+    s.tags = prev.tags.clone();
+    s.pinned = prev.pinned;
+    s.parent = prev.parent.clone();
 }
 
 /// Resolve `role` (its engine `cmd` + `--model`/`--effort`) and set `WTA_AGENT_CMD` so
@@ -605,7 +621,13 @@ fn write_fleet_digest(root: &Path, wt: &Path, task: &str) -> Option<String> {
     Some("CLAUDE.local.md".to_string())
 }
 
-fn new_impl(task: &str, agent_args: &[String], base: Option<&str>, seed: Option<&str>) -> Result<()> {
+fn new_impl(
+    task: &str,
+    agent_args: &[String],
+    base: Option<&str>,
+    seed: Option<&str>,
+    prev: Option<&status::AgentState>,
+) -> Result<()> {
     validate_task(task)?;
     let repo = repo_id()?;
     let idx = assign_slot(&repo); // pick the slot before creating, so setup.sh sees it
@@ -642,7 +664,8 @@ fn new_impl(task: &str, agent_args: &[String], base: Option<&str>, seed: Option<
     let _ = status::record_base(&repo, task, &resolved_base);
     // persist the agent CLI basename so the dashboard can screen-manifest-detect the
     // status of non-Claude agents (which don't report state via hooks)
-    let launch = Launch::from_env();
+    // a recreate keeps the old agent's launch (old state without one → env)
+    let launch = if prev.is_some() { Launch::for_agent(prev) } else { Launch::from_env() };
     if !launch.prog().is_empty() {
         let _ = status::record_engine(&repo, task, launch.prog());
     }
@@ -654,8 +677,11 @@ fn new_impl(task: &str, agent_args: &[String], base: Option<&str>, seed: Option<
         s.agent_cmd = Some(launch.cmd.clone());
         s.skip_permissions = Some(launch.skip_perms);
     });
-    // `wta new --account <name>`: the pane gets that account's CLAUDE_CONFIG_DIR
-    if let Ok(acct) = std::env::var("WTA_ACCOUNT") {
+    // `wta new --account <name>`: the pane gets that account's CLAUDE_CONFIG_DIR.
+    // A recreate keeps the old agent's account (and tags/pin/parent) instead.
+    if let Some(p) = prev {
+        let _ = status::update(&repo, task, |s| carry_over(p, s));
+    } else if let Ok(acct) = std::env::var("WTA_ACCOUNT") {
         if !acct.is_empty() && acct != "default" {
             let _ = status::update(&repo, task, |s| s.account = Some(acct.clone()));
         }
@@ -969,7 +995,7 @@ pub fn handoff(spec: &str, new: &str, agent_args: &[String]) -> Result<()> {
     let prompt = agent_args.join(" ");
     let note = handoff_note(&root, from, &from_branch, prompt.trim());
     // Pass the prompt as the new agent's initial instruction too, so it starts working.
-    new_impl(new, agent_args, Some(&from_branch), Some(&note))?;
+    new_impl(new, agent_args, Some(&from_branch), Some(&note), None)?;
     let _ = status::update(&repo_id_of(&root), new, |s| s.parent = Some(from.to_string()));
     // Carry the checkable spec forward — the durable context (goal + acceptance criteria
     // + plan) that a freeform note can't hold. Git-excluded in the new worktree too.
@@ -4072,6 +4098,29 @@ mod tests {
         // WTA_AGENT_RESUME_ARGS still wins
         assert_eq!(resume_tail_for(&toks("my-agent.sh"), false, Some("-r")), Some(toks("-r")));
         assert_eq!(resume_tail_for(&toks("gemini"), true, Some("")), Some(vec![]));
+    }
+
+    #[test]
+    fn recreate_carries_over_account_tags_pin_parent() {
+        let prev = status::AgentState {
+            account: Some("work".into()),
+            tags: vec!["api".into()],
+            pinned: true,
+            parent: Some("lead".into()),
+            sleeping: true,
+            ..Default::default()
+        };
+        let mut s = status::AgentState { task: "t".into(), ..Default::default() };
+        carry_over(&prev, &mut s);
+        assert_eq!(s.account.as_deref(), Some("work"));
+        assert_eq!(s.tags, vec!["api".to_string()]);
+        assert!(s.pinned);
+        assert_eq!(s.parent.as_deref(), Some("lead"));
+        assert!(!s.sleeping, "a recreated agent starts awake");
+        // the default account is no account
+        let prev = status::AgentState { account: Some("default".into()), ..Default::default() };
+        carry_over(&prev, &mut s);
+        assert_eq!(s.account, None);
     }
 
     #[test]

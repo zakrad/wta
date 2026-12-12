@@ -808,15 +808,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                             // force: the guard proved the worktree is clean and the branch
                             // fully merged, and a plain rm would leave an unmerged branch
                             // behind that makes the `new --base` below bail.
+                            // read the state BEFORE rm deletes it: the new agent keeps
+                            // its engine/model/--safe, account, tags, pin and parent
+                            let prev = status::read_state(&repo, &task);
                             let res = (|| -> anyhow::Result<()> {
                                 worktree::rm_in(&repo, &root, &task, true).context("rm failed")?;
-                                in_repo(&root, || {
-                                    if base.is_empty() {
-                                        worktree::new(&task, &[])
-                                    } else {
-                                        worktree::new_with_base(&task, &[], &base)
-                                    }
-                                })
+                                let base = Some(base.as_str()).filter(|b| !b.is_empty());
+                                in_repo(&root, || worktree::new_like(&task, base, prev.as_ref()))
                             })();
                             match res {
                                 Ok(_) => app.set_info(format!("recreated '{task}' from scratch")),
@@ -1814,6 +1812,10 @@ fn deliver_comments(app: &mut App) {
         .map(|r| (r.session.clone(), r.repo.clone(), r.task.clone()))
         .collect();
     for (session, repo, task) in ready {
+        // a dialog on screen: skip this tick and keep the queue (same check as `S`)
+        if at_dialog(&session) {
+            continue;
+        }
         send_comments(app, &session, &repo, &task);
     }
     // a row that is gone drops out of memory; its file stays (removed with its state)
@@ -1884,6 +1886,19 @@ fn send_comments(app: &mut App, session: &str, repo: &str, task: &str) -> bool {
             status::mark_prompt_sent(repo, task);
             app.set_info(format!("sent {} comment(s) → {task}", notes.len()));
         }
+        // stopped before typing (a dialog came up): nothing landed, so the notes go
+        // back in the queue for the next try
+        Err(e) if e.downcast_ref::<tmux::NotTyped>().is_some() => match requeue_comments(repo, task, &notes) {
+            Ok(q) => {
+                app.comments.insert(session.to_string(), q);
+                app.set_err(format!("'{task}' is at a dialog — answer it first; its comments stay queued"));
+            }
+            Err(e) => app.set_err(format!(
+                "{} comment(s) for '{task}' not sent and not re-queued ({e:#}) — notes: {}",
+                notes.len(),
+                comments_message(&notes)
+            )),
+        },
         // no automatic retry: the text may already sit in the agent's input box, and a
         // retry would type it twice — keep the notes aside (not re-queued) and say where
         Err(e) => {
@@ -1898,6 +1913,20 @@ fn send_comments(app: &mut App, session: &str, repo: &str, task: &str) -> bool {
         }
     }
     true
+}
+
+/// Put notes that were not typed back at the head of the queue file, ahead of any
+/// note queued since (by this or another dash). Returns the new queue.
+fn requeue_comments(repo: &str, task: &str, notes: &[String]) -> Result<Vec<String>> {
+    let mut q = notes.to_vec();
+    q.extend(status::read_comments(repo, task));
+    status::write_comments(repo, task, &q)?;
+    Ok(q)
+}
+
+/// The pane shows a permission/trust dialog: typed text would pick its options.
+fn at_dialog(session: &str) -> bool {
+    tmux::capture(session).map(|p| tmux::looks_interactive_dialog(&p)).unwrap_or(false)
 }
 
 /// `S` in the Diff tab — send the selected agent's queued comments now, ready or not.
@@ -1916,9 +1945,7 @@ fn send_comments_now(app: &mut App) {
         return;
     }
     // ▲ is a permission/trust dialog: typed digits would pick its options
-    let at_dialog = r.status == Status::NeedsInput
-        || tmux::capture(&r.session).map(|p| tmux::looks_interactive_dialog(&p)).unwrap_or(false);
-    if at_dialog {
+    if r.status == Status::NeedsInput || at_dialog(&r.session) {
         app.set_err(format!("'{}' is at a dialog — answer it first; its comments stay queued", r.task));
         return;
     }
@@ -4604,6 +4631,24 @@ mod tests {
         let _ = status::read_comments("t2", "x");
         assert!(!dir.join("state").join("t2").join("comments").exists());
 
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untyped_comments_go_back_to_the_queue_head() {
+        let dir = std::env::temp_dir().join(format!("wta-dash-requeue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        // send_comments cleared the file, then another dash queued a new note
+        status::write_comments("t", "feat", &["c.rs:3: new".to_string()]).unwrap();
+        let sent = vec!["a.rs:1: fix".to_string(), "b.rs:2: why".to_string()];
+        let q = requeue_comments("t", "feat", &sent).unwrap();
+        let want: Vec<String> = vec!["a.rs:1: fix".into(), "b.rs:2: why".into(), "c.rs:3: new".into()];
+        assert_eq!(q, want);
+        assert_eq!(status::read_comments("t", "feat"), want);
+        // nothing was moved aside as unsent
+        assert!(!dir.join("state").join("t").join("comments").join("unsent").exists());
         status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }

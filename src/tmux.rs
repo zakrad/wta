@@ -576,6 +576,20 @@ pub fn pane_is_idle(name: &str) -> bool {
     }
 }
 
+/// `send_text` stopped BEFORE it typed anything (the pane was at a dialog), so the
+/// caller can safely keep or retry the text. Any other `send_text` error may come
+/// after the text was typed. Find it with `err.downcast_ref::<NotTyped>()`.
+#[derive(Debug)]
+pub struct NotTyped(pub String);
+
+impl std::fmt::Display for NotTyped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotTyped {}
+
 /// Type `text` into a session and submit it, hardened against races with a live
 /// agent TUI: literal → settle → echo-confirm → Enter → **consumption-confirm**. Only
 /// presses Enter once the typed text is confirmed on screen, so a dropped burst becomes
@@ -586,7 +600,7 @@ pub fn pane_is_idle(name: &str) -> bool {
 pub fn send_text(name: &str, text: &str) -> Result<bool> {
     // Never type into a dialog: a select menu takes digits as choices.
     if capture(name).map(|p| looks_interactive_dialog(&p)).unwrap_or(false) {
-        bail!("send aborted: '{name}' is at a prompt/dialog");
+        return Err(NotTyped(format!("send aborted: '{name}' is at a prompt/dialog")).into());
     }
     send_literal(name, text)?;
     // let the editor drain the burst before Enter arrives as a distinct event
@@ -704,6 +718,16 @@ pub fn attach_blocking(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_typed_survives_anyhow_and_keeps_its_message() {
+        let e: anyhow::Error = NotTyped("send aborted: 'x' is at a prompt/dialog".into()).into();
+        assert!(e.downcast_ref::<NotTyped>().is_some());
+        assert_eq!(e.to_string(), "send aborted: 'x' is at a prompt/dialog");
+        // a plain error (may come after typing) is not NotTyped
+        let e = anyhow::anyhow!("send aborted: 'x' did not echo typed text");
+        assert!(e.downcast_ref::<NotTyped>().is_none());
+    }
 
     #[test]
     fn hint_bar_off_only_on_zero() {
