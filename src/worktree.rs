@@ -130,12 +130,14 @@ impl Launch {
         Launch { cmd: agent_cmd().split_whitespace().map(String::from).collect(), skip_perms: env_skip_permissions() }
     }
     /// What the agent was spawned with (saved in its state), so a resume keeps its
-    /// engine/model/`--safe`. Old state files without it fall back to the env.
+    /// engine/model/`--safe`. Old state files without it fall back to the env. The env
+    /// can only make it safer: `WTA_SKIP_PERMISSIONS=0` turns the bypass off for every
+    /// resume, even for agents spawned with it on.
     fn for_agent(st: Option<&status::AgentState>) -> Launch {
         let env = Launch::from_env();
         Launch {
             cmd: st.and_then(|s| s.agent_cmd.clone()).filter(|c| !c.is_empty()).unwrap_or(env.cmd),
-            skip_perms: st.and_then(|s| s.skip_permissions).unwrap_or(env.skip_perms),
+            skip_perms: st.and_then(|s| s.skip_permissions).unwrap_or(env.skip_perms) && env.skip_perms,
         }
     }
     fn prog(&self) -> &str {
@@ -645,7 +647,9 @@ fn new_impl(task: &str, agent_args: &[String], base: Option<&str>, seed: Option<
         let _ = status::record_engine(&repo, task, launch.prog());
     }
     // persist the resolved command + `--safe`, so a resume relaunches the same
-    // engine/model/effort/permissions, not the global default
+    // engine/model/effort/permissions, not the global default. `agent_args` (after
+    // `--`) are NOT saved: they mix flags with the first prompt, so they apply to the
+    // first launch only — use --role/--model/WTA_AGENT_CMD for a flag that persists.
     let _ = status::update(&repo, task, |s| {
         s.agent_cmd = Some(launch.cmd.clone());
         s.skip_permissions = Some(launch.skip_perms);
@@ -1767,12 +1771,25 @@ fn repo_of_worktree(wt: &Path) -> Option<String> {
 pub fn resume_session(repo: &str, task: &str, wt: &Path, fresh: bool) -> Result<()> {
     let st = status::read_state(repo, task);
     let launch = Launch::for_agent(st.as_ref());
-    let tail = if fresh { Vec::new() } else { resume_tail(&launch).unwrap_or_default() };
+    let tail = if fresh { Vec::new() } else { resume_tail(st.as_ref(), &launch).unwrap_or_default() };
     resume_session_with(repo, task, wt, st, &launch, &tail)
 }
 
-fn resume_tail(launch: &Launch) -> Option<Vec<String>> {
-    resume_args_for(launch.prog(), std::env::var("WTA_AGENT_RESUME_ARGS").ok().as_deref())
+fn resume_tail(st: Option<&status::AgentState>, launch: &Launch) -> Option<Vec<String>> {
+    let saved = st.is_some_and(|s| s.agent_cmd.as_ref().is_some_and(|c| !c.is_empty()));
+    resume_tail_for(&launch.cmd, saved, std::env::var("WTA_AGENT_RESUME_ARGS").ok().as_deref())
+}
+
+/// The resume flag for `cmd`. `saved` = the command came from the agent's state.
+/// An old state (no saved command) keeps the old default: `--continue` for any
+/// engine. A command that runs Claude through a wrapper (`npx
+/// @anthropic-ai/claude-code`, `env X=1 claude`) also gets `--continue`.
+fn resume_tail_for(cmd: &[String], saved: bool, override_args: Option<&str>) -> Option<Vec<String>> {
+    let wraps_claude = cmd.iter().any(|t| crate::roles::is_claude(t) || t.ends_with("claude-code"));
+    if override_args.is_none() && (!saved || wraps_claude) {
+        return Some(vec!["--continue".into()]);
+    }
+    resume_args_for(cmd.first().map(String::as_str).unwrap_or(""), override_args)
 }
 
 /// A note when resuming `task` can't continue its conversation (an engine with no
@@ -1781,8 +1798,9 @@ pub fn resume_note(repo: &str, task: &str, fresh: bool) -> Option<String> {
     if fresh {
         return None;
     }
-    let launch = Launch::for_agent(status::read_state(repo, task).as_ref());
-    if resume_tail(&launch).is_some() {
+    let st = status::read_state(repo, task);
+    let launch = Launch::for_agent(st.as_ref());
+    if resume_tail(st.as_ref(), &launch).is_some() {
         return None;
     }
     Some(format!(
@@ -1791,12 +1809,14 @@ pub fn resume_note(repo: &str, task: &str, fresh: bool) -> Option<String> {
     ))
 }
 
-/// CLI resume: print the fresh-start note (if any), then resume.
+/// CLI resume: resume, then print the fresh-start note (if any) once it worked.
 fn resume_cli(repo: &str, task: &str, wt: &Path, fresh: bool) -> Result<()> {
-    if let Some(n) = resume_note(repo, task, fresh) {
+    let note = resume_note(repo, task, fresh);
+    resume_session(repo, task, wt, fresh)?;
+    if let Some(n) = note {
         eprintln!("{n}");
     }
-    resume_session(repo, task, wt, fresh)
+    Ok(())
 }
 
 /// A resumed session that died right after launch. Carries the pane's last output so
@@ -3361,6 +3381,7 @@ mod tests {
 
     #[test]
     fn adopt_candidates_finds_then_skips_taken() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // sets HOME
         let base = std::env::temp_dir().join(format!("wta-adopt-{}", std::process::id()));
         let home = base.join("home");
         let repo = base.join("repo");
@@ -3633,5 +3654,67 @@ mod tests {
         let l = Launch::for_agent(Some(&st));
         assert_eq!(l, Launch { cmd: toks("claude"), skip_perms: true });
         assert_eq!(Launch::for_agent(None), l);
+    }
+
+    #[test]
+    fn resume_tail_keeps_old_default_for_legacy_and_wrapped_claude() {
+        // old state (no saved command): `--continue` for any engine, as before
+        assert_eq!(resume_tail_for(&toks("my-agent.sh"), false, None), Some(toks("--continue")));
+        assert_eq!(resume_tail_for(&toks("codex"), false, None), Some(toks("--continue")));
+        // saved commands use the per-engine table
+        assert_eq!(resume_tail_for(&toks("codex -m o3"), true, None), Some(toks("resume --last")));
+        assert_eq!(resume_tail_for(&toks("gemini"), true, None), None);
+        // Claude behind a wrapper still continues
+        assert_eq!(resume_tail_for(&toks("npx @anthropic-ai/claude-code"), true, None), Some(toks("--continue")));
+        assert_eq!(resume_tail_for(&toks("env FOO=1 claude"), true, None), Some(toks("--continue")));
+        // WTA_AGENT_RESUME_ARGS still wins
+        assert_eq!(resume_tail_for(&toks("my-agent.sh"), false, Some("-r")), Some(toks("-r")));
+        assert_eq!(resume_tail_for(&toks("gemini"), true, Some("")), Some(vec![]));
+    }
+
+    #[test]
+    fn env_safe_overrides_saved_bypass() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let st = status::AgentState { agent_cmd: Some(toks("claude")), skip_permissions: Some(true), ..Default::default() };
+        std::env::set_var("WTA_SKIP_PERMISSIONS", "0");
+        assert!(!Launch::for_agent(Some(&st)).skip_perms, "global opt-out makes resumes safe");
+        std::env::remove_var("WTA_SKIP_PERMISSIONS");
+        assert!(Launch::for_agent(Some(&st)).skip_perms);
+    }
+
+    #[test]
+    fn saved_launch_round_trips_through_state() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("wta-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("WTA_AGENT_CMD");
+        std::env::remove_var("WTA_SKIP_PERMISSIONS");
+        std::env::remove_var("WTA_AGENT_RESUME_ARGS");
+        let (repo, task) = ("/tmp/wta-test-repo", "t1");
+        status::update(repo, task, |s| {
+            s.agent_cmd = Some(toks("codex -m o3"));
+            s.skip_permissions = Some(false);
+        })
+        .unwrap();
+        // a hook write over it keeps both fields
+        status::record(repo, task, "exited", "/x").unwrap();
+        let st = status::read_state(repo, task).unwrap();
+        assert_eq!(st.agent_cmd, Some(toks("codex -m o3")));
+        assert_eq!(st.skip_permissions, Some(false));
+        let l = Launch::for_agent(Some(&st));
+        assert_eq!(l, Launch { cmd: toks("codex -m o3"), skip_perms: false });
+        assert_eq!(resume_tail(Some(&st), &l), Some(toks("resume --last")));
+        assert_eq!(resume_note(repo, task, false), None);
+        // an engine with no resume flag gets a note
+        status::update(repo, task, |s| s.agent_cmd = Some(toks("gemini"))).unwrap();
+        assert!(resume_note(repo, task, false).unwrap().contains("'gemini'"));
+        assert_eq!(resume_note(repo, task, true), None);
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -889,7 +889,11 @@ Resume relaunches the command the agent was started with (engine, `--role`,
 `--model`, `--effort`, `--safe`), then adds the engine's resume flag: claude
 `--continue`, codex `resume --last`. Other engines start a fresh conversation (wta
 says so). Set `WTA_AGENT_RESUME_ARGS` to give the flag yourself (or empty to just
-relaunch it).
+relaunch it). Agents from before this change have no saved command: they resume with
+the current `WTA_AGENT_CMD` and `--continue`, as before. Args after `--` in `wta new`
+apply to the first launch only; use `--role`, `--model` or `WTA_AGENT_CMD` for a flag
+that must stay on resume. `WTA_SKIP_PERMISSIONS=0` still turns the permission bypass
+off on every resume.
 
 ### Status detection for any agent (screen manifests)
 
@@ -969,8 +973,8 @@ all work with any CLI. A couple of conveniences lean **Claude Code**:
 - **Auto-trust-dismiss** (`WTA_AUTO_TRUST`) only matches Claude's folder-trust
   prompt; it's a harmless no-op for other agents.
 
-The defaults also lean Claude — `WTA_AGENT_CMD=claude`,
-`WTA_AGENT_RESUME_ARGS=--continue`, and `CLAUDE.local.md`/`.mcp.json` in
+The defaults also lean Claude — `WTA_AGENT_CMD=claude`, a per-engine resume
+flag (claude `--continue`, codex `resume --last`, others start fresh), and `CLAUDE.local.md`/`.mcp.json` in
 `WTA_CONTEXT_FILES`. Override them for your CLI and everything else works.
 
 ---
