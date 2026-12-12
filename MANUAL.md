@@ -146,7 +146,7 @@ Right: **Preview** (live, full-color capture of the agent's pane) and **Diff**
 | `B` | board view (columns by state) |
 | `=` | compare a fanout group, keep one |
 | `C` | Diff tab: comment on the cursor line (`Shift+↑↓` moves it) |
-| `S` | Diff tab: send the queued comments now, even if the agent is not ready |
+| `S` | Diff tab: send the queued comments now, even if the agent is not ready (not while it is at a ▲ dialog) |
 | `A` | move the agent to the next Claude account |
 | `,` | settings |
 | `r` | refresh · `?` help · `q` quit |

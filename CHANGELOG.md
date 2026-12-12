@@ -8,7 +8,8 @@ All notable changes to **wta** are documented here. The format is based on
 
 - **Queued diff comments survive a dash restart** — the `C` queue is saved per agent
   under `~/.wta/state/<repo>/comments/`. `S` in the Diff tab sends it now, even if
-  the agent is not ready.
+  the agent is not ready (never into a ▲ dialog; notes whose send fails are kept in
+  `comments/unsent/`).
 
 ## [0.4.4] — 2026-11-16
 

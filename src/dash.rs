@@ -1863,12 +1863,13 @@ fn comments_message(notes: &[String]) -> String {
 }
 
 /// Send one agent's queued notes now and clear its queue (memory + file).
-fn send_comments(app: &mut App, session: &str, repo: &str, task: &str) {
+/// Returns false if the file held no notes (another dash sent or cleared them).
+fn send_comments(app: &mut App, session: &str, repo: &str, task: &str) -> bool {
     // the file is the truth: another dash may have sent them already
     let notes = status::read_comments(repo, task);
     app.comments.remove(session);
     if notes.is_empty() {
-        return;
+        return false;
     }
     // clear before sending, so a second dash can't send them twice
     let _ = status::write_comments(repo, task, &[]);
@@ -1878,12 +1879,19 @@ fn send_comments(app: &mut App, session: &str, repo: &str, task: &str) {
             app.set_info(format!("sent {} comment(s) → {task}", notes.len()));
         }
         // no automatic retry: the text may already sit in the agent's input box, and a
-        // retry would type it twice — say so and let the user check
-        Err(e) => app.set_err(format!(
-            "{} comment(s) for '{task}' not submitted ({e}) — attach (↵) to check its input",
-            notes.len()
-        )),
+        // retry would type it twice — keep the notes aside (not re-queued) and say where
+        Err(e) => {
+            let kept = match status::save_unsent_comments(repo, task, &notes) {
+                Ok(p) => format!("notes kept in {}", p.display()),
+                Err(_) => format!("notes: {}", comments_message(&notes)),
+            };
+            app.set_err(format!(
+                "{} comment(s) for '{task}' not submitted ({e}) — attach (↵) to check its input; {kept}",
+                notes.len()
+            ))
+        }
     }
+    true
 }
 
 /// `S` in the Diff tab — send the selected agent's queued comments now, ready or not.
@@ -1901,7 +1909,16 @@ fn send_comments_now(app: &mut App) {
         app.set_err(format!("'{}' is not running — resume it first; its comments stay queued", r.task));
         return;
     }
-    send_comments(app, &r.session, &r.repo, &r.task);
+    // ▲ is a permission/trust dialog: typed digits would pick its options
+    let at_dialog = r.status == Status::NeedsInput
+        || tmux::capture(&r.session).map(|p| tmux::looks_interactive_dialog(&p)).unwrap_or(false);
+    if at_dialog {
+        app.set_err(format!("'{}' is at a dialog — answer it first; its comments stay queued", r.task));
+        return;
+    }
+    if !send_comments(app, &r.session, &r.repo, &r.task) {
+        app.set_info(format!("no comments queued for '{}' (already sent)", r.task));
+    }
 }
 
 /// Board column for a row: 0 working · 1 needs you · 2 ready · 3 merged · 4 stopped.
@@ -4325,8 +4342,6 @@ fn render_modal(f: &mut Frame, app: &App) {
             );
         }
         Modal::Help => {
-            let area = centered(64, 34, f.area());
-            f.render_widget(Clear, area);
             let k = |key: &str, desc: &str| {
                 Line::from(vec![
                     Span::styled(
@@ -4383,6 +4398,9 @@ fn render_modal(f: &mut Frame, app: &App) {
                     Style::default().fg(Color::DarkGray),
                 ),
             ];
+            // fit the content (+2 for the border); `centered` clamps to the terminal
+            let area = centered(64, body.len() as u16 + 2, f.area());
+            f.render_widget(Clear, area);
             f.render_widget(
                 Paragraph::new(body).block(
                     Block::default()
@@ -4554,6 +4572,35 @@ fn centered(w: u16, h: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn comments_survive_a_new_dash_and_clear_with_state() {
+        let dir = std::env::temp_dir().join(format!("wta-dash-comments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let r = row("feat", Status::Running, true, 0, 0);
+        let session = r.session.clone();
+
+        let mut app = App::new();
+        app.all_rows = vec![r.clone()];
+        assert!(queue_comment(&mut app, &session, "feat", "a.rs:1: fix".into()));
+        // a fresh dash (the old one quit) restores the queue → ✎1
+        let mut app2 = App::new();
+        app2.all_rows = vec![r];
+        load_comments(&mut app2);
+        assert_eq!(app2.comments.get(&session), Some(&vec!["a.rs:1: fix".to_string()]));
+
+        let file = dir.join("state").join("t").join("comments").join("feat.json");
+        assert!(file.exists());
+        status::remove_state("t", "feat");
+        assert!(!file.exists());
+        // a read alone makes no `comments/` dir
+        let _ = status::read_comments("t2", "x");
+        assert!(!dir.join("state").join("t2").join("comments").exists());
+
+        status::TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn comments_message_joins_notes() {

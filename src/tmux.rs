@@ -571,6 +571,10 @@ pub fn pane_is_idle(name: &str) -> bool {
 /// pane" is not "the agent consumed the turn" (it may sit at a multiline prompt). Used by
 /// the dashboard quick-send, the peer relay (`wta send`), and the Telegram bridge.
 pub fn send_text(name: &str, text: &str) -> Result<bool> {
+    // Never type into a dialog: a select menu takes digits as choices.
+    if capture(name).map(|p| looks_interactive_dialog(&p)).unwrap_or(false) {
+        bail!("send aborted: '{name}' is at a prompt/dialog");
+    }
     send_literal(name, text)?;
     // let the editor drain the burst before Enter arrives as a distinct event
     sleep(Duration::from_millis(60));

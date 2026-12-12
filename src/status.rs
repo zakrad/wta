@@ -42,7 +42,17 @@ pub struct AgentState {
     pub account: Option<String>, // Claude account (`wta account`) — its CLAUDE_CONFIG_DIR is set in the pane
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests point `~/.wta` here (per thread), so they never touch the real state.
+    pub static TEST_WTA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn wta_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = TEST_WTA_DIR.with(|d| d.borrow().clone()) {
+        return Ok(d);
+    }
     let home = dirs::home_dir().context("cannot locate home directory")?;
     Ok(home.join(".wta"))
 }
@@ -72,15 +82,26 @@ pub fn remove_state(repo: &str, task: &str) {
     if let Ok(p) = comments_path(repo, task) {
         let _ = std::fs::remove_file(p);
     }
+    if let Ok(p) = unsent_comments_path(repo, task) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 // ---- queued diff comments (dash `C`), a sidecar so hooks that rewrite the state file
 // never clobber them; under `comments/` so `read_states` doesn't try to parse them ----
 
 /// `~/.wta/state/<repo>/comments/<task>.json` — the agent's queued review notes.
+/// The dir is made on the first write, not here.
 fn comments_path(repo: &str, task: &str) -> Result<PathBuf> {
     let d = repo_dir(repo)?.join("comments");
-    std::fs::create_dir_all(&d).ok();
+    Ok(d.join(format!("{}.json", crate::tmux::sanitize_task(task))))
+}
+
+/// `~/.wta/state/<repo>/comments/unsent/<task>.json` — notes whose send failed.
+/// Kept apart so they are never sent again on their own (the text may already sit
+/// in the agent's input box).
+fn unsent_comments_path(repo: &str, task: &str) -> Result<PathBuf> {
+    let d = repo_dir(repo)?.join("comments").join("unsent");
     Ok(d.join(format!("{}.json", crate::tmux::sanitize_task(task))))
 }
 
@@ -96,6 +117,9 @@ fn write_comments_at(path: &std::path::Path, notes: &[String]) -> Result<()> {
             _ => return Ok(()),
         }
     }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
     atomic_write(path, &serde_json::to_vec_pretty(notes)?)?;
     Ok(())
 }
@@ -108,6 +132,15 @@ pub fn read_comments(repo: &str, task: &str) -> Vec<String> {
 /// Replace the agent's queued diff comments (empty clears them).
 pub fn write_comments(repo: &str, task: &str, notes: &[String]) -> Result<()> {
     write_comments_at(&comments_path(repo, task)?, notes)
+}
+
+/// Keep notes whose send failed (added to any kept before); returns the file path.
+pub fn save_unsent_comments(repo: &str, task: &str, notes: &[String]) -> Result<PathBuf> {
+    let p = unsent_comments_path(repo, task)?;
+    let mut all = read_comments_at(&p);
+    all.extend(notes.iter().cloned());
+    write_comments_at(&p, &all)?;
+    Ok(p)
 }
 
 fn now_unix() -> u64 {
@@ -520,6 +553,21 @@ pub fn install_hooks(global: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsent_comments_kept_apart() {
+        let dir = std::env::temp_dir().join(format!("wta-unsent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        save_unsent_comments("r", "t", &["a".to_string()]).unwrap();
+        let p = save_unsent_comments("r", "t", &["b".to_string()]).unwrap();
+        assert_eq!(read_comments_at(&p), vec!["a".to_string(), "b".to_string()]);
+        assert!(read_comments("r", "t").is_empty()); // never re-sent on its own
+        remove_state("r", "t");
+        assert!(!p.exists());
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn comments_save_load_clear() {
