@@ -12,6 +12,8 @@ All notable changes to **wta** are documented here. The format is based on
   (and `--global` also fixes account settings).
 - **`wta doctor` flags broken hooks** — FAIL when a wta hook in `~/.claude`, the repo or
   an account's settings.json names a missing or non-executable binary, with the fix command.
+- **Stale guard hooks are found and fixed.** `wta doctor` checks each agent worktree's
+  guard hook, and `wta install-hooks` rewrites it when it names an old path.
 
 ## [0.4.4] — 2026-11-16
 

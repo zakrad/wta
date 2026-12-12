@@ -14,7 +14,7 @@
 
 use anyhow::{Context, Result};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The built-in deny rules. Returns `Some(reason)` to BLOCK the command, else `None`.
 /// Deliberately narrow + high-signal so it catches accidents without tripping normal
@@ -195,6 +195,39 @@ pub fn seed_worktree(root: &Path, wt: &Path) -> Option<String> {
     }
 }
 
+/// Point a stale wta guard hook in `path` (a worktree's `settings.local.json`) at
+/// `command`. Returns true when it rewrote one. A file with no wta guard hook is left alone.
+pub fn refresh_hook(path: &Path, command: &str) -> Result<bool> {
+    let Ok(bytes) = std::fs::read(path) else { return Ok(false) };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(false) };
+    let stale = v
+        .pointer("/hooks/PreToolUse")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.get("hooks").and_then(|h| h.as_array()))
+        .flatten()
+        .filter_map(|h| h.get("command").and_then(|c| c.as_str()))
+        .any(|c| c != command && crate::selfpath::hook_bin(c, "guard-check").is_some());
+    if stale {
+        write_pretooluse(path, command)?;
+    }
+    Ok(stale)
+}
+
+/// `refresh_hook` for every agent worktree of `root`, with this binary's stable path.
+/// Returns the files it rewrote.
+pub fn refresh_worktrees(root: &Path) -> Vec<PathBuf> {
+    let Some(exe) = crate::selfpath::stable_exe() else { return Vec::new() };
+    let cmd = format!("{} guard-check", exe.to_string_lossy());
+    crate::worktree::list_managed_in(root)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.path.join(".claude/settings.local.json"))
+        .filter(|f| refresh_hook(f, &cmd).unwrap_or(false))
+        .collect()
+}
+
 /// Merge a PreToolUse Bash hook into a Claude settings file, fail-closed (never clobber
 /// an existing file we can't parse), idempotent (don't double-add our command).
 fn write_pretooluse(path: &Path, command: &str) -> Result<()> {
@@ -347,5 +380,38 @@ mod tests {
         ] {
             assert!(guard_evaluate(ok).is_none(), "{ok} should be allowed");
         }
+    }
+
+    #[test]
+    fn refresh_hook_rewrites_stale_guard_and_doctor_sees_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("wta-guard-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".claude")).unwrap();
+        let good = d.join("wta");
+        std::fs::write(&good, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = d.join(".claude/settings.local.json");
+        let gone = d.join("target/release/wta");
+        let v = serde_json::json!({"hooks": {"PreToolUse": [{"matcher": "Bash",
+            "hooks": [{"type": "command", "command": format!("{} guard-check", gone.display())}]}]}});
+        std::fs::write(&f, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(crate::selfpath::broken_hook_bins(&f), vec![gone.to_string_lossy().into_owned()]);
+
+        let cmd = format!("{} guard-check", good.display());
+        assert!(refresh_hook(&f, &cmd).unwrap());
+        assert!(crate::selfpath::broken_hook_bins(&f).is_empty());
+        assert!(!refresh_hook(&f, &cmd).unwrap(), "already current");
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], cmd.as_str());
+
+        // a worktree without a guard hook is not given one
+        let plain = d.join("plain.json");
+        std::fs::write(&plain, r#"{"model":"x"}"#).unwrap();
+        assert!(!refresh_hook(&plain, &cmd).unwrap());
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), r#"{"model":"x"}"#);
+        assert!(!refresh_hook(&d.join("missing.json"), &cmd).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

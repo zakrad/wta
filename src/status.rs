@@ -425,6 +425,7 @@ pub fn write_order(repo: &str, map: &HashMap<String, u32>) -> Result<()> {
 /// `wta install-hooks [--global]`. Writes the PATH `wta` when it is this binary (see
 /// `selfpath`), and rewrites wta hooks that name an old path. `--global` also refreshes
 /// `~/.wta/accounts/*/settings.json` (copies of your settings, made by `account add`).
+/// Inside a repo it also fixes stale guard hooks in the agent worktrees.
 pub fn install_hooks(global: bool) -> Result<()> {
     let exe = crate::selfpath::stable_exe().context("cannot resolve own path")?;
     let exe = exe.to_string_lossy();
@@ -436,18 +437,40 @@ pub fn install_hooks(global: bool) -> Result<()> {
     write_status_hooks(&target, &exe)?;
     println!("wrote wta hooks into {}", target.display());
     if global {
-        for (name, dir) in crate::account::list() {
-            let s = dir.join("settings.json");
-            if !s.exists() {
-                continue;
-            }
-            match write_status_hooks(&s, &exe) {
-                Ok(()) => println!("wrote wta hooks into {} (account {name})", s.display()),
-                Err(e) => eprintln!("skipped account {name}: {e}"),
-            }
+        refresh_account_hooks(&crate::account::list(), &exe);
+    }
+    // the guard hook lives in each worktree's settings.local.json; fix stale paths there
+    if let Ok(root) = crate::worktree::repo_root() {
+        for f in crate::guard::refresh_worktrees(&root) {
+            println!("rewrote stale guard hook in {}", f.display());
         }
     }
     Ok(())
+}
+
+/// Refresh wta hooks in each account's `settings.json`. A symlinked file (shared with
+/// another settings file) is skipped: the atomic rename would replace the link with a copy.
+fn refresh_account_hooks(accounts: &[(String, std::path::PathBuf)], exe: &str) -> Vec<std::path::PathBuf> {
+    let mut done = Vec::new();
+    for (name, dir) in accounts {
+        let s = dir.join("settings.json");
+        match std::fs::symlink_metadata(&s) {
+            Err(_) => continue,
+            Ok(m) if m.file_type().is_symlink() => {
+                println!("skipped {} (account {name}): it is a symlink", s.display());
+                continue;
+            }
+            Ok(_) => {}
+        }
+        match write_status_hooks(&s, exe) {
+            Ok(()) => {
+                println!("wrote wta hooks into {} (account {name})", s.display());
+                done.push(s);
+            }
+            Err(e) => eprintln!("skipped account {name}: {e}"),
+        }
+    }
+    done
 }
 
 /// Merge wta's status hooks (`<exe> status <state>`) into one Claude settings file.
@@ -494,6 +517,29 @@ fn write_status_hooks(target: &std::path::Path, exe: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_hooks_refreshed_but_symlinks_skipped() {
+        let d = std::env::temp_dir().join(format!("wta-acct-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (a, b, c) = (d.join("a"), d.join("b"), d.join("c"));
+        for x in [&a, &b, &c] {
+            std::fs::create_dir_all(x).unwrap();
+        }
+        std::fs::write(a.join("settings.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/gone/wta status waiting"}]}]}}"#).unwrap();
+        let shared = d.join("shared.json");
+        std::fs::write(&shared, "{}").unwrap();
+        std::os::unix::fs::symlink(&shared, b.join("settings.json")).unwrap();
+        // c has no settings.json: skipped
+        let accts = vec![("a".to_string(), a.clone()), ("b".to_string(), b.clone()), ("c".to_string(), c)];
+        let done = refresh_account_hooks(&accts, "/new/wta");
+        assert_eq!(done, vec![a.join("settings.json")]);
+        let body = std::fs::read_to_string(a.join("settings.json")).unwrap();
+        assert!(body.contains("/new/wta status waiting") && !body.contains("/gone/wta"));
+        assert!(std::fs::symlink_metadata(b.join("settings.json")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn write_status_hooks_rewrites_stale_path_and_keeps_others() {

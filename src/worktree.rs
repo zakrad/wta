@@ -2944,6 +2944,10 @@ pub fn doctor() -> Result<()> {
     }
     if let Some(r) = &root {
         hook_files.push((r.join(".claude/settings.json"), "wta install-hooks"));
+        // the guard hook: a dead path there fails open, so Bash runs unguarded
+        for w in list_managed_in(r).unwrap_or_default() {
+            hook_files.push((w.path.join(".claude/settings.local.json"), "wta install-hooks"));
+        }
     }
     for (_, d) in crate::account::list() {
         hook_files.push((d.join("settings.json"), "wta install-hooks --global"));

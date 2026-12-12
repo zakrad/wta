@@ -42,13 +42,27 @@ fn pick_stable(exe: &Path, path_var: Option<OsString>) -> PathBuf {
 }
 
 /// Is `bin` runnable? A path must exist and be executable; a bare name must be on PATH.
+/// A leading `~/` or `$HOME/` is expanded; other `$VAR`s can't be judged, so they pass.
 pub fn runnable(bin: &str) -> bool {
+    let expanded = expand_home(bin, dirs::home_dir().as_deref());
+    let bin = expanded.to_string_lossy();
+    if bin.contains('$') {
+        return true;
+    }
     if bin.contains('/') {
-        return is_exec(Path::new(bin));
+        return is_exec(&expanded);
     }
     std::env::var_os("PATH")
-        .map(|pv| std::env::split_paths(&pv).any(|d| is_exec(&d.join(bin))))
+        .map(|pv| std::env::split_paths(&pv).any(|d| is_exec(&d.join(bin.as_ref()))))
         .unwrap_or(false)
+}
+
+/// `bin` with a leading `~/` or `$HOME/` replaced by `home`.
+fn expand_home(bin: &str, home: Option<&Path>) -> PathBuf {
+    match (bin.strip_prefix("~/").or_else(|| bin.strip_prefix("$HOME/")), home) {
+        (Some(rest), Some(h)) => h.join(rest),
+        _ => PathBuf::from(bin),
+    }
 }
 
 fn is_exec(p: &Path) -> bool {
@@ -57,10 +71,20 @@ fn is_exec(p: &Path) -> bool {
 }
 
 /// If `cmd` is a wta hook command `<bin> <sub>` (bin's file name is `wta`), its bin.
-/// `sub` is e.g. `status waiting` or `guard-check`.
+/// `sub` is e.g. `status waiting` or `guard-check`. A prefix with shell syntax (an env
+/// assignment, `cd x &&`, `;`) is not ours: we would drop it on rewrite.
 pub fn hook_bin<'a>(cmd: &'a str, sub: &str) -> Option<&'a str> {
     let bin = cmd.trim().strip_suffix(sub)?.strip_suffix(' ')?.trim();
-    let bin = bin.trim_matches(|c| c == '\'' || c == '"');
+    let quoted = bin.len() >= 2
+        && (bin.starts_with('\'') && bin.ends_with('\'') || bin.starts_with('"') && bin.ends_with('"'));
+    let bin = if quoted {
+        &bin[1..bin.len() - 1]
+    } else {
+        if bin.contains(|c: char| c.is_whitespace() || matches!(c, '=' | ';' | '&' | '|')) {
+            return None;
+        }
+        bin
+    };
     (Path::new(bin).file_name()? == "wta").then_some(bin)
 }
 
@@ -83,7 +107,11 @@ pub fn upsert_hook(list: &mut Vec<serde_json::Value>, cmd: &str, sub: &str, new_
         let Some(hs) = g.get_mut("hooks").and_then(|h| h.as_array_mut()) else { continue };
         let before = hs.len();
         hs.retain_mut(|h| {
-            let ours = h.get("command").and_then(|c| c.as_str()).is_some_and(|c| hook_bin(c, sub).is_some());
+            // exact match too, so a binary not named `wta` (e.g. `wta-dev`) stays idempotent
+            let ours = h
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| c == cmd || hook_bin(c, sub).is_some());
             if !ours {
                 return true;
             }
@@ -177,6 +205,30 @@ mod tests {
         assert_eq!(any_hook_bin("wta status waiting"), Some("wta"));
         assert_eq!(any_hook_bin("echo hi"), None);
         assert_eq!(any_hook_bin("/x/wta foo waiting"), None);
+        // shell prefixes are not ours
+        assert_eq!(any_hook_bin("WTA_X=1 /x/wta status waiting"), None);
+        assert_eq!(any_hook_bin("cd /x && /y/wta status waiting"), None);
+        assert_eq!(any_hook_bin("'/a b/wta' guard-check"), Some("/a b/wta"));
+    }
+
+    #[test]
+    fn runnable_expands_home_and_skips_vars() {
+        assert!(runnable("$SOMEDIR/wta"));
+        assert!(!runnable("/definitely/not/here/wta"));
+        let h = Path::new("/h");
+        assert_eq!(expand_home("~/.cargo/bin/wta", Some(h)), h.join(".cargo/bin/wta"));
+        assert_eq!(expand_home("$HOME/bin/wta", Some(h)), h.join("bin/wta"));
+        assert_eq!(expand_home("/x/wta", Some(h)), PathBuf::from("/x/wta"));
+    }
+
+    #[test]
+    fn upsert_is_idempotent_for_other_bin_names() {
+        let cmd = "/x/wta-dev status waiting";
+        let group = json!({"hooks": [{"type": "command", "command": cmd}]});
+        let mut list = Vec::new();
+        upsert_hook(&mut list, cmd, "status waiting", group.clone());
+        upsert_hook(&mut list, cmd, "status waiting", group);
+        assert_eq!(list.len(), 1);
     }
 
     #[test]
