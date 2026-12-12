@@ -3187,16 +3187,88 @@ pub fn matrix(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// First line of `<bin> --version` (tries stderr too — some tools print there),
-/// or None if the binary isn't on PATH.
-fn probe_version(bin: &str) -> Option<String> {
-    let out = Command::new(bin).arg("--version").output().ok()?;
-    let text = if out.status.success() { &out.stdout } else { &out.stderr };
+/// What `<bin> --version` told doctor.
+#[derive(Debug, PartialEq)]
+enum Probe {
+    /// First non-empty output line.
+    Version(String),
+    /// The binary resolves, but printed nothing in time (or failed to start).
+    NoOutput,
+    /// Not on PATH (or the path is missing / not executable).
+    NotFound,
+}
+
+/// `probe_version_within` with doctor's 3s budget.
+fn probe_version(bin: &str) -> Probe {
+    probe_version_within(bin, std::time::Duration::from_secs(3))
+}
+
+/// First line of `<bin> --version` (tries stderr too — some tools print there). PATH
+/// resolution is checked first, so a hang or a crash never reads as "not found". stdin
+/// is null and the probe is killed after `limit`: an engine that ignores `--version`
+/// and waits for input must not hang doctor.
+fn probe_version_within(bin: &str, limit: std::time::Duration) -> Probe {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+    if bin.is_empty() || !crate::selfpath::runnable(bin) {
+        return Probe::NotFound;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // own process group, so a timeout kills a wrapper script's children too
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Probe::NotFound,
+        Err(_) => return Probe::NoOutput,
+    };
+    // read the pipes on threads: a full pipe must not block the child, and a
+    // grandchild holding a pipe open must not block us
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        if let Some(mut p) = pipe {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = p.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+        }
+        rx
+    };
+    let out_rx = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_rx = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{}", child.id())])
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Probe::NoOutput;
+    };
+    let grace = std::time::Duration::from_millis(500);
+    let left = deadline.saturating_duration_since(Instant::now()).max(grace);
+    let stdout = out_rx.recv_timeout(left).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
+    let text = if status.success() { &stdout } else { &stderr };
     String::from_utf8_lossy(text)
         .lines()
         .next()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
+        .map(Probe::Version)
+        .unwrap_or(Probe::NoOutput)
 }
 
 /// Does a Claude settings.json wire wta's status hooks? (looks for a `wta status
@@ -3257,12 +3329,14 @@ pub fn doctor() -> Result<()> {
         None => println!("  {} tmux — NOT FOUND (required)", ok(false)),
     }
     match probe_version("git") {
-        Some(v) => println!("  {} git — {v}", ok(true)),
-        None => println!("  {} git — NOT FOUND (required)", ok(false)),
+        Probe::Version(v) => println!("  {} git — {v}", ok(true)),
+        Probe::NoOutput => println!("  {} git — found, no version output", ok(true)),
+        Probe::NotFound => println!("  {} git — NOT FOUND (required)", ok(false)),
     }
     match probe_version("gh") {
-        Some(v) => println!("  {} gh — {v}  (for `push --pr`)", ok(true)),
-        None => println!("  \u{2013} gh — not found (optional; only `push --pr` needs it)"),
+        Probe::Version(v) => println!("  {} gh — {v}  (for `push --pr`)", ok(true)),
+        Probe::NoOutput => println!("  {} gh — found, no version output  (for `push --pr`)", ok(true)),
+        Probe::NotFound => println!("  \u{2013} gh — not found (optional; only `push --pr` needs it)"),
     }
 
     // Agent engines, per role — the whole point: which binary/version actually runs.
@@ -3282,8 +3356,11 @@ pub fn doctor() -> Result<()> {
             crate::roles::resolve(role, None, None, None, &rev_base, root.as_deref());
         let bin = cmd.split_whitespace().next().unwrap_or("");
         match probe_version(bin) {
-            Some(v) => println!("  {} {role}: {cmd}  →  {v}", ok(true)),
-            None => println!("  {} {role}: {cmd}  →  '{bin}' NOT FOUND on PATH", ok(false)),
+            Probe::Version(v) => println!("  {} {role}: {cmd}  →  {v}", ok(true)),
+            Probe::NoOutput => {
+                println!("  {} {role}: {cmd}  →  '{bin}' found, no version output", ok(true))
+            }
+            Probe::NotFound => println!("  {} {role}: {cmd}  →  '{bin}' NOT FOUND on PATH", ok(false)),
         }
     }
 
@@ -3603,6 +3680,37 @@ pub fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_version_times_out_and_tells_missing_from_silent() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let d = std::env::temp_dir().join(format!("wta-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let script = |name: &str, body: &str| {
+            let p = d.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let good = script("good", "echo 'good 1.2.3'");
+        let silent = script("silent", "exit 0");
+        // ignores --version and waits on stdin, with a child that keeps the pipes open
+        let hang = script("hang", "sleep 30 & cat; wait");
+        // generous for the quick ones: a fresh script's first exec can be slow (macOS
+        // scans it) while the rest of the suite runs
+        let lim = Duration::from_secs(10);
+        assert_eq!(probe_version_within(&good, lim), Probe::Version("good 1.2.3".into()));
+        assert_eq!(probe_version_within(&silent, lim), Probe::NoOutput);
+        let t = Instant::now();
+        assert_eq!(probe_version_within(&hang, Duration::from_millis(500)), Probe::NoOutput);
+        assert!(t.elapsed() < Duration::from_secs(5), "probe must not hang: {:?}", t.elapsed());
+        assert_eq!(probe_version_within(&d.join("nope").to_string_lossy(), lim), Probe::NotFound);
+        assert_eq!(probe_version_within("wta-surely-not-on-path-xyz", lim), Probe::NotFound);
+        assert_eq!(probe_version_within("", lim), Probe::NotFound);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// Removes a scratch dir on drop, so a failed assert does not leave it in temp.
     struct Scratch(PathBuf);

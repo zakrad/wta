@@ -65,11 +65,11 @@ fn state_root() -> Result<PathBuf> {
     Ok(wta_dir()?.join("state"))
 }
 
-/// Per-repo state directory `~/.wta/state/<repo>/`.
+/// Per-repo state directory `~/.wta/state/<repo>/`. Only a path: it is not created
+/// here, so a lookup (e.g. from outside a repo) never leaves an empty phantom repo
+/// dir. Each write makes its parent dir first.
 pub fn repo_dir(repo: &str) -> Result<PathBuf> {
-    let d = state_root()?.join(repo);
-    std::fs::create_dir_all(&d).ok();
-    Ok(d)
+    Ok(state_root()?.join(repo))
 }
 
 pub fn state_path(repo: &str, task: &str) -> Result<PathBuf> {
@@ -166,6 +166,9 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 
 fn save(st: &AgentState) -> Result<()> {
     let final_path = state_path(&st.repo, &st.task)?;
+    if let Some(d) = final_path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
     atomic_write(&final_path, &serde_json::to_vec_pretty(st)?)?;
     Ok(())
 }
@@ -680,5 +683,64 @@ mod tests {
         assert_eq!(v["hooks"]["Notification"].as_array().unwrap().len(), 1);
         assert_eq!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "/opt/homebrew/bin/wta status running");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_status_hooks_drops_dead_hooks_with_other_states() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("wta-hooks-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("wta");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = d.join("settings.json");
+        std::fs::write(
+            &s,
+            r#"{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"/old/wta status needs-input"},{"type":"command","command":"echo mine"}]}],
+                "Stop":[{"hooks":[{"type":"command","command":"/old/wta status stop"}]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(crate::selfpath::broken_hook_bins(&s), vec!["/old/wta".to_string()]);
+        let exe = exe.to_string_lossy();
+        write_status_hooks(&s, &exe).unwrap();
+        assert!(crate::selfpath::broken_hook_bins(&s).is_empty(), "doctor is clean after install-hooks");
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&s).unwrap()).unwrap();
+        let n = v["hooks"]["Notification"].as_array().unwrap();
+        assert_eq!(n.len(), 2);
+        assert_eq!(n[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(n[0]["hooks"][0]["command"], "echo mine");
+        assert_eq!(n[1]["hooks"][0]["command"], format!("{exe} status needs_input"));
+        let stop = v["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert_eq!(stop[0]["hooks"][0]["command"], format!("{exe} status waiting"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lookups_do_not_create_repo_dir_but_writes_do() {
+        let dir = std::env::temp_dir().join(format!("wta-phantom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let rd = repo_dir("ghost").unwrap();
+        assert!(read_state("ghost", "t").is_none());
+        assert!(read_states("ghost").unwrap().is_empty());
+        assert!(read_comments("ghost", "t").is_empty());
+        assert!(read_order("ghost").is_empty());
+        assert!(base_of("ghost", "t").is_none());
+        remove_state("ghost", "t");
+        write_comments("ghost", "t", &[]).unwrap(); // clearing an empty queue writes nothing
+        assert!(!rd.exists(), "a lookup must not leave a phantom repo dir");
+        // every write path makes the dir itself
+        record("r1", "t", "running", "/x").unwrap();
+        assert_eq!(read_state("r1", "t").unwrap().status, "running");
+        update("r2", "t", |s| s.pinned = true).unwrap();
+        assert!(read_state("r2", "t").is_some());
+        write_comments("r3", "t", &["n".to_string()]).unwrap();
+        assert_eq!(read_comments("r3", "t"), vec!["n".to_string()]);
+        write_order("r4", &HashMap::from([("t".to_string(), 1)])).unwrap();
+        assert_eq!(read_order("r4").get("t"), Some(&1));
+        TEST_WTA_DIR.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
