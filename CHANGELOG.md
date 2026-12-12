@@ -4,7 +4,7 @@ All notable changes to **wta** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [0.4.5] — 2026-12-12
 
 ### Fixed
 - **Safe remove** — `wta rm` (and dashboard `D`) without force now refuses an agent
